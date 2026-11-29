@@ -14,7 +14,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "6（マスタ表示）";
+const APP_VERSION = "7（仕込み記録）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo"};
 
 /* ---------- state ---------- */
@@ -201,7 +201,7 @@ async function openStore(s){
   items = []; itemsLoaded = false; settings = Object.assign({}, DEFAULT_SETTINGS);
   Object.keys(docs).forEach(k=>delete docs[k]);
   if(!isManager()) view.tab = "today";
-  view.step = null; acctOpen = false;
+  view.step = null; acctOpen = false; logRows = null;
   render();
   await guarded(()=>Promise.all([loadItems(), loadSettings(), loadDay()]));
   if(store!==s) return;                 // switched again while loading
@@ -263,16 +263,38 @@ function stockSource(step){
   if(step.meal==="lunch") return {path:countPath(addDays(view.date,-1),"dinner"), date:addDays(view.date,-1), step:"count-dinner", label:"前日 21:00"};
   return {path:countPath(view.date,"lunch"), date:view.date, step:"count-lunch", label:"本日 15:00"};
 }
-function stepStatus(step){
-  if(step.kind==="count"){ const d=docs[countPath(view.date,step.meal)]; return d ? {t:"入力済",c:"done"} : {t:"未入力",c:""}; }
+// a prep entry is "done" (仕込んだ) or "skipped" (仕込めなかった); entries saved before v7 have no status and count as done
+function entryStatus(e){ return e ? (e.status==="skipped" ? "skipped" : "done") : null; }
+const SKIP_REASONS = ["材料がない", "時間が足りない", "機材が使えない", "その他"];
+// for one meal of the viewed day: which items had to be prepped, and which of them still have no entry
+function prepProgress(meal){
+  const step = STEPS.find(s=>s.kind==="prep" && s.meal===meal);
   const src = docs[stockSource(step).path];
-  if(!src) return {t:"在庫待ち",c:""};
+  if(src===undefined) return {loading:true, required:[], pending:[], skipped:0};
+  if(!src) return {noStock:true, required:[], pending:[], skipped:0};   // stock unknown: nothing can be required
   const dt = dayType(view.date).type;
-  const needed = items.filter(it=>{const j=judge(it, num(src.values&&src.values[it.id]), dt);return j.level!=="ok"&&j.level!=="unk";});
-  const done = (docs[prepPath(view.date,step.meal)]||{}).done||{};
-  const n = needed.filter(it=>done[it.id]).length;
-  if(needed.length===0) return {t:"仕込み不要",c:"done"};
-  return n>=needed.length ? {t:"完了",c:"done"} : {t:n+"/"+needed.length,c:""};
+  const required = items.filter(it=>{ const l=judge(it, num(src.values&&src.values[it.id]), dt).level; return l==="high"||l==="mid"||l==="low"; });
+  const done = (docs[prepPath(view.date,meal)]||{}).done||{};
+  return {required, pending: required.filter(it=>!done[it.id]), skipped: required.filter(it=>entryStatus(done[it.id])==="skipped").length};
+}
+// the stock count after a service stays closed until that service's prep has an entry for every required item
+function countLock(meal){
+  if(docs[countPath(view.date,meal)]) return null;              // already counted: keep it editable
+  const p = prepProgress(meal);
+  if(p.loading) return {loading:true};
+  return p.pending.length ? p : null;
+}
+function stepStatus(step){
+  if(step.kind==="count"){
+    if(docs[countPath(view.date,step.meal)]) return {t:"入力済",c:"done"};
+    const lock = countLock(step.meal);
+    return lock && !lock.loading ? {t:"仕込み入力待ち",c:"lock"} : {t:"未入力",c:""};
+  }
+  const p = prepProgress(step.meal);
+  if(p.loading || p.noStock) return {t:"在庫待ち",c:""};
+  if(!p.required.length) return {t:"仕込み不要",c:"done"};
+  if(p.pending.length) return {t:(p.required.length-p.pending.length)+"/"+p.required.length,c:""};
+  return {t: p.skipped ? "完了・できず"+p.skipped : "完了", c:"done"};
 }
 
 /* ---------- render ---------- */
@@ -307,6 +329,7 @@ function render(){
   if(!itemsLoaded){ main.innerHTML = h + `<div class="empty-state"><b>読み込み中…</b>仕込み食材と在庫を読み込んでいます。</div>`; return; }
   if(view.tab==="today") h += renderToday();
   else if(view.tab==="items") h += renderItems();
+  else if(view.tab==="log") h += renderLog();
   else h += renderRules();
   main.innerHTML = h;
   main.querySelectorAll(".mf-memo textarea").forEach(fitTextarea);
@@ -406,7 +429,11 @@ function renderPrep(step, type){
   const active = rows.filter(r=>r.j.level!=="ok");
   const ok = rows.filter(r=>r.j.level==="ok");
   const cnt = k=>rows.filter(r=>r.j.level===k).length;
-  const doneN = active.filter(r=>done[r.it.id]).length;
+  const required = active.filter(r=>r.j.level!=="unk");
+  const doneN = required.filter(r=>entryStatus(done[r.it.id])==="done").length;
+  const skipN = required.filter(r=>entryStatus(done[r.it.id])==="skipped").length;
+  const leftN = required.length - doneN - skipN;
+  const countStep = STEPS.find(s=>s.kind==="count" && s.meal===step.meal);
 
   let h = `<section class="sec-head"><h2>${step.time} ${esc(step.label)}</h2>
     <span class="sub">在庫は ${esc(src.label)} の入力値 ・ ${type==="pre"?"休日前":"平日"}の閾値で計算</span></section>`;
@@ -415,7 +442,12 @@ function renderPrep(step, type){
   h += `<div class="summary">
     <span class="pill lv-high">高 ${cnt("high")}</span><span class="pill lv-mid">中 ${cnt("mid")}</span><span class="pill lv-low">低 ${cnt("low")}</span>
     ${cnt("unk")?`<span class="pill lv-unk">在庫不明 ${cnt("unk")}</span>`:""}<span class="pill lv-ok">足りている ${ok.length}</span>
-    <span class="pill lv-done">仕込み済 ${doneN}/${active.length}</span></div>`;
+    <span class="pill lv-done">仕込んだ ${doneN}</span>${skipN?`<span class="pill lv-skip">できなかった ${skipN}</span>`:""}
+    ${required.length?(leftN?`<span class="pill lv-left">未入力 ${leftN}</span>`:`<span class="pill lv-done">入力完了</span>`):""}</div>`;
+  if(required.length && leftN)
+    h += `<p class="lockhint">すべての食材を「仕込んだ」か「できなかった」にすると、${countStep.time} の在庫入力に進めます。</p>`;
+  else if(required.length)
+    h += `<div class="banner okb"><b>仕込みの入力が終わりました</b><span>${countStep.time} の在庫入力に進めます。</span><button class="btn" data-act="step" data-key="${countStep.key}">${countStep.time} 在庫入力へ</button></div>`;
   if(active.length){
     h += `<div class="list">` + active.map(r=>prepRow(r, done, qtyDraft, pPath)).join("") + `</div>`;
   } else if(srcDoc){
@@ -428,14 +460,14 @@ function renderPrep(step, type){
 }
 
 function prepRow(r, done, qtyDraft, pPath){
-  const it=r.it, j=r.j, lv=LV[j.level], d=done[it.id];
+  const it=r.it, j=r.j, lv=LV[j.level], d=done[it.id], st=entryStatus(d);
   const unit = esc(it.unit||"");
   const pct = j.stock==null||!j.th ? 0 : Math.min(100, Math.round(j.stock/j.th*100));
   const batch = nz(it.batch,0), byBatch = batch>0;
   // batches: how many fixed-size rounds bring the stock back to the threshold
   const nBatch = byBatch ? (j.need!=null ? Math.round(j.need/batch) : Math.ceil(nz(j.th,0)/batch - 1e-9)) : null;
   const suggested = byBatch ? (nBatch>0 ? String(nBatch) : "") : (j.need!=null && j.need>0 ? fmt(j.need) : "");
-  const defQty = d ? d.qty : (it.id in qtyDraft ? qtyDraft[it.id] : suggested);
+  const defQty = st==="done" ? d.qty : (it.id in qtyDraft ? qtyDraft[it.id] : suggested);
   const needHtml = byBatch
     ? `<span class="need num"><span class="lbl">${j.need==null?"目安":"仕込む回数"}</span>${nBatch}<small>回分</small><span class="sub">1回 ${fmt(batch)}${unit}${nBatch>0?` ・ 計 ${fmt(nBatch*batch)}${unit}`:""}</span></span>`
     : `<span class="need num"><span class="lbl">${j.need==null?"目安":"必要量"}</span>${j.need==null?fmt(j.th):fmt(j.need)}<small>${unit}</small><span class="sub">回数を決めていない食材</span></span>`;
@@ -443,15 +475,20 @@ function prepRow(r, done, qtyDraft, pPath){
   const ctrl = byBatch
     ? `<span class="pstep"><button data-act="pinc" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-n="-1" aria-label="回数を減らす">−</button>${input}<button data-act="pinc" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-n="1" aria-label="回数を増やす">＋</button><span class="u">回</span></span>`
     : `<span class="pstep">${input}<span class="u">${unit}</span></span>`;
-  return `<div class="row b-${j.level} ${d?"is-done":""}">
+  const reasons = st==="skipped"
+    ? `<div class="reasons"><span class="rlbl">できなかった理由</span>${SKIP_REASONS.map(x=>`<button class="rchip" data-act="reason" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-r="${esc(x)}" aria-pressed="${d.reason===x}">${esc(x)}</button>`).join("")}</div>`
+    : "";
+  return `<div class="row b-${j.level} ${st==="done"?"is-done":""} ${st==="skipped"?"is-skipped":""}">
     <div class="lvchip lv-${j.level}" title="優先度スコア ${fmt(j.score)}">${lv.t}<small>${lv.s}</small></div>
     <div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}<span class="cat">${esc(it.cat||"")}${it.cat?" ・ ":""}重み ${nz(it.weight,3)}</span>${it.memo?`<span class="memo">${esc(it.memo)}</span>`:""}</div>
     <div class="gauge"><span class="nums num">在庫 <b>${j.stock==null?"未入力":fmt(j.stock)}</b> / 閾値 ${fmt(j.th)} ${unit}</span><span class="bar"><i style="width:${pct}%"></i></span></div>
     <div class="needc">${needHtml}</div>
     <div class="act">
-      ${ctrl}
-      <button class="check" data-act="done" data-id="${esc(it.id)}" data-path="${esc(pPath)}" aria-pressed="${!!d}">${d?"✓ 仕込み済":"仕込んだ"}</button>
+      ${st==="skipped" ? "" : ctrl}
+      <button class="check" data-act="done" data-id="${esc(it.id)}" data-path="${esc(pPath)}" aria-pressed="${st==="done"}">${st==="done"?"✓ 仕込んだ":"仕込んだ"}</button>
+      <button class="skip" data-act="skip" data-id="${esc(it.id)}" data-path="${esc(pPath)}" aria-pressed="${st==="skipped"}">${st==="skipped"?"✕ できなかった":"できなかった"}</button>
     </div>
+    ${reasons}
   </div>`;
 }
 
@@ -466,6 +503,17 @@ function renderCount(step, type){
   const next = step.meal==="lunch" ? "本日 17:00 のディナー仕込み" : "翌日 10:00 のランチ仕込み";
   let h = `<section class="sec-head"><h2>${step.time} ${esc(step.label)}</h2>
     <span class="sub">いま残っている量を入力 ・ この値が${next}の在庫になります</span></section>`;
+  const lock = countLock(step.meal);
+  if(lock && lock.loading) return h + `<div class="banner">仕込みの記録を読み込み中…</div>`;
+  if(lock){
+    const ps = STEPS.find(s=>s.kind==="prep" && s.meal===step.meal);
+    return h + `<div class="locked">
+      <b>先に ${ps.time} ${esc(ps.label)} の入力を済ませてください</b>
+      <p>仕込みが必要な食材が、まだ ${lock.pending.length} 件「仕込んだ」か「できなかった」になっていません。全部入力すると、在庫を入力できます。</p>
+      <ul>${lock.pending.slice(0,8).map(it=>`<li>${esc(it.name||"(名前なし)")}</li>`).join("")}${lock.pending.length>8?`<li>ほか ${lock.pending.length-8} 件</li>`:""}</ul>
+      <button class="btn primary" data-act="step" data-key="${ps.key}">${ps.time} ${esc(ps.label)} へ</button>
+    </div>`;
+  }
   if(saved && saved.savedAt) h += `<div class="banner"><span>保存済み：${esc(new Date(saved.savedAt).toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"}))}。直して「保存」すると上書きします。</span></div>`;
   Object.keys(groups).forEach(c=>{
     h += `<div class="cgroup"><h3>${esc(c)}</h3><div class="list">` + groups[c].map(it=>{
@@ -526,6 +574,62 @@ function renderItems(){
   return h;
 }
 
+/* ---------- 仕込み記録 (managers): what was prepped and what was missed ---------- */
+let logRows = null, logDays = 14, logOnlySkipped = false, logLoading = false;
+async function loadLog(){
+  if(!ready() || !store) return;
+  logLoading = true; render();
+  const from = addDays(ymd(new Date()), -(logDays-1));
+  const {data, error} = await sb.from("prep").select("id, day, meal, done").eq("store_id", sid()).gte("day", from)
+    .order("day", {ascending:false});
+  logLoading = false;
+  if(error){ logRows = []; toast("記録を読み込めませんでした"); }
+  else logRows = (data||[]).sort((a,b)=> a.day===b.day ? (a.meal==="dinner"?-1:1) : (a.day<b.day?1:-1));
+  queueRender(true);
+}
+function renderLog(){
+  let h = `<section class="sec-head"><h2>仕込み記録</h2><span class="sub">スタッフが入力した「仕込んだ／できなかった」の記録</span></section>
+    <div class="daybar">
+      ${[7,14,30].map(n=>`<button class="btn ${logDays===n?"primary":""}" data-act="logDays" data-n="${n}">${n}日間</button>`).join("")}
+      <button class="toggle" data-act="logOnly" aria-pressed="${logOnlySkipped}"><span class="box">${logOnlySkipped?"✓":""}</span>できなかった回だけ表示</button>
+    </div>`;
+  if(logLoading || logRows===null) return h + `<div class="banner">読み込み中…</div>`;
+  const nameOf = (id,e)=> e.name || itemName(id) || "(削除された食材)";
+  let doneN=0, skipN=0; const byReason={}, byItem={};
+  logRows.forEach(r=>Object.entries(r.done||{}).forEach(([id,e])=>{
+    if(entryStatus(e)==="skipped"){ skipN++; const rs=e.reason||"理由なし"; byReason[rs]=(byReason[rs]||0)+1; const n=nameOf(id,e); byItem[n]=(byItem[n]||0)+1; }
+    else doneN++;
+  }));
+  const rate = doneN+skipN ? Math.round(doneN/(doneN+skipN)*100) : null;
+  h += `<div class="logsum">
+    <div class="stat"><span>仕込んだ</span><b class="num">${doneN}</b></div>
+    <div class="stat bad"><span>できなかった</span><b class="num">${skipN}</b></div>
+    <div class="stat"><span>実施率</span><b class="num">${rate==null?"—":rate+"%"}</b></div>
+  </div>`;
+  if(skipN){
+    const top = Object.entries(byItem).sort((a,b)=>b[1]-a[1]).slice(0,6);
+    h += `<div class="card"><h3>できなかった内訳</h3>
+      <div class="kv"><span class="k">理由別</span><span>${Object.entries(byReason).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<span class="pill lv-skip">${esc(k)} ${v}</span>`).join(" ")}</span></div>
+      <div class="kv"><span class="k">多い食材</span><span>${top.map(([k,v])=>`<span class="pill lv-ok">${esc(k)} ${v}回</span>`).join(" ")}</span></div>
+    </div>`;
+  }
+  const rows = logRows.filter(r=>!logOnlySkipped || Object.values(r.done||{}).some(e=>entryStatus(e)==="skipped"));
+  if(!rows.length) return h + `<div class="empty-state"><b>${logOnlySkipped?"できなかった記録はありません":"この期間の記録はありません"}</b>今日の仕込みで「仕込んだ」「できなかった」を入力すると、ここに残ります。</div>`;
+  h += `<div class="list">` + rows.map(r=>{
+    const ents = Object.entries(r.done||{});
+    const sk = ents.filter(([,e])=>entryStatus(e)==="skipped"), dn = ents.filter(([,e])=>entryStatus(e)==="done");
+    const st = STEPS.find(s=>s.kind==="prep" && s.meal===r.meal);
+    return `<div class="logrow ${sk.length?"has-skip":""}">
+      <div class="lg-when"><b class="num">${esc(md(r.day))}</b><span>${st?st.time+" "+esc(st.label):esc(r.meal)}</span></div>
+      <div class="lg-body">
+        ${sk.length?`<div class="lg-skip">${sk.map(([id,e])=>`<span class="skipitem"><b>${esc(nameOf(id,e))}</b><em>${esc(e.reason||"理由なし")}</em></span>`).join("")}</div>`:`<div class="lg-ok">すべて仕込みました</div>`}
+        ${dn.length?`<div class="lg-done">仕込んだ：${dn.map(([id,e])=>esc(nameOf(id,e))+(e.batches!=null&&e.batches!==""?` ${esc(fmt(num(e.batches)))}回`:(e.amount!=null?` ${esc(fmt(num(e.amount)))}${esc(e.unit||"")}`:""))).join("、")}</div>`:""}
+      </div>
+    </div>`;
+  }).join("") + `</div>`;
+  return h;
+}
+
 function renderRules(){
   const pre = settings.preWeekdays||[];
   const ov = Object.keys(settings.overrides||{}).filter(d=>d>=addDays(ymd(new Date()),-7)).sort();
@@ -578,7 +682,13 @@ document.addEventListener("click", e=>{
   const b = e.target.closest("[data-act],[data-tab]");
   if(!b || b.closest("#login")) return;
   const act = b.dataset.act;
-  if(b.closest(".tabs") || act==="tab"){ view.tab = isManager() ? b.dataset.tab : "today"; pendingDelete=null; pendingLogout=false; render(); window.scrollTo(0,0); return; }
+  if(b.closest(".tabs") || act==="tab"){
+    view.tab = isManager() ? b.dataset.tab : "today"; pendingDelete=null; pendingLogout=false; render(); window.scrollTo(0,0);
+    if(view.tab==="log") loadLog();
+    return;
+  }
+  if(act==="logDays"){ logDays = +b.dataset.n; loadLog(); return; }
+  if(act==="logOnly"){ logOnlySkipped = !logOnlySkipped; render(); return; }
   if(act==="pickStore"){ const s=stores.find(x=>x.id===b.dataset.id); if(s && (!store || s.id!==store.id)) openStore(s); else { acctOpen=false; render(); } return; }
   if(act==="reload"){ refreshAll(); return; }
   if(act==="day"){ view.date=addDays(view.date, +b.dataset.n); view.step=null; changeDay(); return; }
@@ -600,6 +710,8 @@ document.addEventListener("click", e=>{
   // everything below changes the master or settings: managers only
   if(["toggleDay","holEve","clearOv","wk","addItem","move","del","delSamples"].includes(act) && !isManager()) return;
   if(act==="done") return togglePrep(b.dataset.path, b.dataset.id);
+  if(act==="skip") return toggleSkip(b.dataset.path, b.dataset.id);
+  if(act==="reason") return setReason(b.dataset.path, b.dataset.id, b.dataset.r);
   if(act==="pinc"){
     const inp = document.getElementById("pq-"+b.dataset.id);
     inp.value = String(Math.max(0, Math.round(num(inp.value)||0) + (+b.dataset.n)));
@@ -646,7 +758,7 @@ document.addEventListener("change", e=>{
   if(t.dataset.act==="rule"){ const v=num(t.value); if(v!=null&&v>=0) saveSettings({[t.dataset.k]:v}); return; }
   if(t.dataset.act==="pqty"){
     const path=t.dataset.path, id=t.dataset.id, cur=((docs[path]||{}).done)||{};
-    if(cur[id]){ const done=Object.assign({},cur); done[id]=Object.assign({},cur[id],prepRecord(id, t.value)); writePrep(path, done); }
+    if(entryStatus(cur[id])==="done"){ const done=Object.assign({},cur); done[id]=Object.assign({},cur[id],prepRecord(id, t.value)); writePrep(path, done); }
   }
 });
 
@@ -688,16 +800,29 @@ function writePrep(path, done){
 }
 function togglePrep(path, id){
   const cur = Object.assign({}, ((docs[path]||{}).done)||{});
-  if(cur[id]) delete cur[id];
-  else { const inp=document.getElementById("pq-"+id); cur[id]=Object.assign(prepRecord(id, inp?inp.value:""), {at:new Date().toISOString()}); }
+  if(entryStatus(cur[id])==="done") delete cur[id];
+  else { const inp=document.getElementById("pq-"+id); cur[id]=Object.assign(prepRecord(id, inp?inp.value:""), {status:"done", at:new Date().toISOString()}); }
   writePrep(path, cur);
 }
-// what was prepped: rounds (for fixed-batch items) and the resulting amount
+function toggleSkip(path, id){
+  const cur = Object.assign({}, ((docs[path]||{}).done)||{});
+  if(entryStatus(cur[id])==="skipped") delete cur[id];
+  else cur[id] = {status:"skipped", reason:"", name:itemName(id), at:new Date().toISOString()};
+  writePrep(path, cur);
+}
+function setReason(path, id, reason){
+  const cur = Object.assign({}, ((docs[path]||{}).done)||{});
+  if(entryStatus(cur[id])!=="skipped") return;
+  cur[id] = Object.assign({}, cur[id], {reason: cur[id].reason===reason ? "" : reason});
+  writePrep(path, cur);
+}
+function itemName(id){ const it = items.find(x=>x.id===id); return it ? it.name : ""; }
+// what was prepped: rounds (for fixed-batch items) and the resulting amount; the name is kept for the record screen
 function prepRecord(id, raw){
   const it = items.find(x=>x.id===id) || {};
   const batch = nz(it.batch,0), v = num(raw);
-  if(batch>0) return {qty:raw, batches:v, amount:v==null?null:v*batch};
-  return {qty:raw, batches:null, amount:v};
+  if(batch>0) return {qty:raw, batches:v, amount:v==null?null:v*batch, name:it.name||"", unit:it.unit||"", batch};
+  return {qty:raw, batches:null, amount:v, name:it.name||"", unit:it.unit||""};
 }
 function addItem(){
   if(!ready() || !isManager()) return;
