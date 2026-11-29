@@ -368,14 +368,25 @@ function prepRow(r, done, qtyDraft, pPath){
   const it=r.it, j=r.j, lv=LV[j.level], d=done[it.id];
   const unit = esc(it.unit||"");
   const pct = j.stock==null||!j.th ? 0 : Math.min(100, Math.round(j.stock/j.th*100));
-  const defQty = d ? d.qty : (it.id in qtyDraft ? qtyDraft[it.id] : (j.need!=null && j.need>0 ? fmt(j.need) : ""));
+  const batch = nz(it.batch,0), byBatch = batch>0;
+  // batches: how many fixed-size rounds bring the stock back to the threshold
+  const nBatch = byBatch ? (j.need!=null ? Math.round(j.need/batch) : Math.ceil(nz(j.th,0)/batch - 1e-9)) : null;
+  const suggested = byBatch ? (nBatch>0 ? String(nBatch) : "") : (j.need!=null && j.need>0 ? fmt(j.need) : "");
+  const defQty = d ? d.qty : (it.id in qtyDraft ? qtyDraft[it.id] : suggested);
+  const needHtml = byBatch
+    ? `<span class="need num"><span class="lbl">${j.need==null?"目安":"仕込む回数"}</span>${nBatch}<small>回分</small><span class="sub">1回 ${fmt(batch)}${unit}${nBatch>0?` ・ 計 ${fmt(nBatch*batch)}${unit}`:""}</span></span>`
+    : `<span class="need num"><span class="lbl">${j.need==null?"目安":"必要量"}</span>${j.need==null?fmt(j.th):fmt(j.need)}<small>${unit}</small><span class="sub">回数を決めていない食材</span></span>`;
+  const input = `<input class="qty num" id="pq-${esc(it.id)}" inputmode="decimal" aria-label="${esc(it.name)}の${byBatch?"仕込み回数":"仕込み量"}" data-act="pqty" data-id="${esc(it.id)}" data-path="${esc(pPath)}" value="${esc(defQty)}" placeholder="${byBatch?"回":"量"}">`;
+  const ctrl = byBatch
+    ? `<span class="pstep"><button data-act="pinc" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-n="-1" aria-label="回数を減らす">−</button>${input}<button data-act="pinc" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-n="1" aria-label="回数を増やす">＋</button><span class="u">回</span></span>`
+    : `<span class="pstep">${input}<span class="u">${unit}</span></span>`;
   return `<div class="row b-${j.level} ${d?"is-done":""}">
     <div class="lvchip lv-${j.level}" title="優先度スコア ${fmt(j.score)}">${lv.t}<small>${lv.s}</small></div>
     <div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}<span class="cat">${esc(it.cat||"")}${it.cat?" ・ ":""}重み ${nz(it.weight,3)}</span></div>
     <div class="gauge"><span class="nums num">在庫 <b>${j.stock==null?"未入力":fmt(j.stock)}</b> / 閾値 ${fmt(j.th)} ${unit}</span><span class="bar"><i style="width:${pct}%"></i></span></div>
-    <div class="needc"><span class="need num"><span class="lbl">必要量</span>${j.need==null?fmt(j.th):fmt(j.need)}<small>${unit}${j.need==null?" (目安)":""}</small></span></div>
+    <div class="needc">${needHtml}</div>
     <div class="act">
-      <input class="qty num" id="pq-${esc(it.id)}" inputmode="decimal" aria-label="${esc(it.name)}の仕込み量" data-act="pqty" data-id="${esc(it.id)}" data-path="${esc(pPath)}" value="${esc(defQty)}" placeholder="量">
+      ${ctrl}
       <button class="check" data-act="done" data-id="${esc(it.id)}" data-path="${esc(pPath)}" aria-pressed="${!!d}">${d?"✓ 仕込み済":"仕込んだ"}</button>
     </div>
   </div>`;
@@ -415,11 +426,11 @@ function renderCount(step, type){
 
 function renderItems(){
   let h = `<section class="sec-head"><h2>食材と閾値</h2><span class="sub">変更は入力欄から離れた時点で保存されます</span></section>
-  <p class="help">閾値＝その営業の前に用意しておきたい量。平日と休日前で別々に設定します。重みは 1〜5（5 が欠けると一番困る食材）。仕込み単位を入れると、必要量をその単位で切り上げます（例：1回で 2kg 作るなら 2）。</p>`;
+  <p class="help">閾値＝その営業の前に用意しておきたい量。平日と休日前で別々に設定します。重みは 1〜5（5 が欠けると一番困る食材）。「1回の仕込み量」を入れた食材は、閾値を下回ったら何回分仕込むか（1回分・2回分…）で表示します（例：1回で 2kg 作るなら 2）。空欄の食材は、足りない量をそのまま表示します。</p>`;
   if(!items.length) h += `<div class="empty-state"><b>まだ食材がありません</b>下の「食材を追加」から登録してください。</div>`;
   else {
     h += `<div class="tablewrap"><table class="ed"><thead><tr>
-      <th>並び</th><th style="min-width:160px">食材名</th><th>分類</th><th>単位</th><th>重み</th><th>平日 閾値</th><th>休日前 閾値</th><th>仕込み単位</th><th>入力の刻み</th><th></th></tr></thead><tbody>`;
+      <th>並び</th><th style="min-width:160px">食材名</th><th>分類</th><th>単位</th><th>重み</th><th>平日 閾値</th><th>休日前 閾値</th><th>1回の仕込み量</th><th>入力の刻み</th><th></th></tr></thead><tbody>`;
     items.forEach((it,i)=>{
       const f=(k,cls,extra)=>`<input id="ed-${esc(it.id)}-${k}" class="${cls||""}" data-act="edit" data-id="${esc(it.id)}" data-k="${k}" value="${esc(it[k]==null?"":it[k])}" ${extra||""} aria-label="${k}">`;
       h += `<tr>
@@ -427,7 +438,7 @@ function renderItems(){
         <td>${f("name")}</td><td>${f("cat")}</td><td style="width:84px">${f("unit")}</td>
         <td style="width:80px"><select id="ed-${esc(it.id)}-weight" data-act="edit" data-id="${esc(it.id)}" data-k="weight" aria-label="重み">${[1,2,3,4,5].map(w=>`<option value="${w}" ${nz(it.weight,3)===w?"selected":""}>${w}</option>`).join("")}</select></td>
         <td style="width:96px">${f("thWeekday","n num",'inputmode="decimal"')}</td><td style="width:96px">${f("thPre","n num",'inputmode="decimal"')}</td>
-        <td style="width:96px">${f("batch","n num",'inputmode="decimal" placeholder="なし"')}</td><td style="width:90px">${f("step","n num",'inputmode="decimal" placeholder="1"')}</td>
+        <td style="width:96px">${f("batch","n num",'inputmode="decimal" placeholder="決めない"')}</td><td style="width:90px">${f("step","n num",'inputmode="decimal" placeholder="1"')}</td>
         <td><button class="del ${pendingDelete===it.id?"arm":""}" data-act="del" data-id="${esc(it.id)}" aria-label="削除">${pendingDelete===it.id?"削除する":"✕"}</button></td></tr>`;
     });
     h += `</tbody></table></div>`;
@@ -456,7 +467,8 @@ function renderRules(){
 高       : 在庫 ÷ 閾値 ≦ ${fmt(settings.emptyRatio)}  または  スコア ≧ ${fmt(settings.hiScore)}
 中       : スコア ≧ ${fmt(settings.midScore)}
 低       : それ以外で不足あり
-必要量   = 閾値 − 在庫（仕込み単位があれば切り上げ）</div>
+仕込む回数 = (閾値 − 在庫) ÷ 1回の仕込み量 を切り上げ
+            （1回の仕込み量がない食材は 必要量 = 閾値 − 在庫）</div>
     <div class="fields">
       <label>高：残りがこの割合以下 <input class="num" id="r-empty" inputmode="decimal" data-act="rule" data-k="emptyRatio" value="${fmt(settings.emptyRatio)}"></label>
       <label>高：スコアがこれ以上 <input class="num" id="r-hi" inputmode="decimal" data-act="rule" data-k="hiScore" value="${fmt(settings.hiScore)}"></label>
@@ -509,6 +521,13 @@ document.addEventListener("click", e=>{
     pendingLogout=false; sb.auth.signOut(); return;
   }
   if(act==="done") return togglePrep(b.dataset.path, b.dataset.id);
+  if(act==="pinc"){
+    const inp = document.getElementById("pq-"+b.dataset.id);
+    inp.value = String(Math.max(0, Math.round(num(inp.value)||0) + (+b.dataset.n)));
+    inp.dispatchEvent(new Event("input", {bubbles:true}));
+    inp.dispatchEvent(new Event("change", {bubbles:true}));
+    return;
+  }
   if(act==="inc"){
     const it = items.find(x=>x.id===b.dataset.id); const path=b.dataset.path;
     const inp = document.getElementById("cv-"+b.dataset.id);
@@ -545,7 +564,7 @@ document.addEventListener("change", e=>{
   if(t.dataset.act==="rule"){ const v=num(t.value); if(v!=null&&v>=0) saveSettings({[t.dataset.k]:v}); return; }
   if(t.dataset.act==="pqty"){
     const path=t.dataset.path, id=t.dataset.id, cur=((docs[path]||{}).done)||{};
-    if(cur[id]){ const done=Object.assign({},cur); done[id]=Object.assign({},cur[id],{qty:t.value}); writePrep(path, done); }
+    if(cur[id]){ const done=Object.assign({},cur); done[id]=Object.assign({},cur[id],prepRecord(id, t.value)); writePrep(path, done); }
   }
 });
 
@@ -584,8 +603,15 @@ function writePrep(path, done){
 function togglePrep(path, id){
   const cur = Object.assign({}, ((docs[path]||{}).done)||{});
   if(cur[id]) delete cur[id];
-  else { const inp=document.getElementById("pq-"+id); cur[id]={qty:inp?inp.value:"", at:new Date().toISOString()}; }
+  else { const inp=document.getElementById("pq-"+id); cur[id]=Object.assign(prepRecord(id, inp?inp.value:""), {at:new Date().toISOString()}); }
   writePrep(path, cur);
+}
+// what was prepped: rounds (for fixed-batch items) and the resulting amount
+function prepRecord(id, raw){
+  const it = items.find(x=>x.id===id) || {};
+  const batch = nz(it.batch,0), v = num(raw);
+  if(batch>0) return {qty:raw, batches:v, amount:v==null?null:v*batch};
+  return {qty:raw, batches:null, amount:v};
 }
 function addItem(){
   if(!ready()) return;

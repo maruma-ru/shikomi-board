@@ -10,7 +10,7 @@ create table if not exists public.items (
   weight      int     not null default 3 check (weight between 1 and 5),  -- 重み 1〜5
   th_weekday  numeric,                               -- 平日の閾値
   th_pre      numeric,                               -- 休日前の閾値
-  batch       numeric,                               -- 仕込み単位（必要量をこの単位で切り上げ）
+  batch       numeric,                               -- 1回の仕込み量（閾値を下回ったら何回分仕込むかで表示）
   step        numeric,                               -- 在庫入力の ± 1回分
   sort        int     not null default 0,            -- 並び順
   sample      boolean not null default false,        -- 例として入れた食材
