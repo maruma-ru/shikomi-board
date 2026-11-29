@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>仕込みボード</title>
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1A2024" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="仕込み">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=BIZ+UDPGothic:wght@400;700&family=Zen+Kaku+Gothic+New:wght@500;700&display=swap">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1 class="brand">仕込みボード</h1>
+    <span class="clock num" id="clock">--:--</span>
+    <nav class="tabs" role="tablist" aria-label="画面切り替え" id="tabs" hidden>
+      <button id="tab-today" role="tab" data-tab="today" aria-selected="true">今日の仕込み</button>
+      <button id="tab-items" role="tab" data-tab="items" aria-selected="false">食材と閾値</button>
+      <button id="tab-rules" role="tab" data-tab="rules" aria-selected="false">曜日・優先度</button>
+    </nav>
+    <button class="iconbtn" id="wake" aria-pressed="false" title="iPadの画面が自動で消えないようにします">画面を点けたままにする</button>
+  </div>
+</header>
+
+<main class="wrap" id="main">
+  <div class="empty-state"><b>読み込み中…</b>仕込みボードを起動しています。</div>
+</main>
+<div class="offline" id="offline" hidden>オフラインです。入力内容は通信が戻ってから保存してください。</div>
+<div class="toast" id="toast" hidden></div>
+
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/dist/umd/supabase.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

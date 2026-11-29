@@ -1,0 +1,646 @@
+(function(){
+"use strict";
+
+/* ---------- constants ---------- */
+const STEPS = [
+  {key:"prep-lunch",  time:"10:00", label:"ランチ仕込み",   kind:"prep",  meal:"lunch"},
+  {key:"count-lunch", time:"15:00", label:"ランチ後の在庫", kind:"count", meal:"lunch"},
+  {key:"prep-dinner", time:"17:00", label:"ディナー仕込み", kind:"prep",  meal:"dinner"},
+  {key:"count-dinner",time:"21:00", label:"ディナー後の在庫",kind:"count", meal:"dinner"}
+];
+const WD = ["日","月","火","水","木","金","土"];
+const LV = {
+  high:{t:"高",s:"すぐ仕込む",rank:0}, mid:{t:"中",s:"早めに",rank:1}, low:{t:"低",s:"余裕あり",rank:2},
+  unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
+};
+const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
+const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step"};
+
+/* ---------- state ---------- */
+const cfg = window.SHIKOMI_CONFIG || {};
+let sb = null;              // Supabase client
+let session = null;
+let authChecked = false;
+let items = [];             // sorted by order
+let itemsLoaded = false;
+let settings = Object.assign({}, DEFAULT_SETTINGS);
+const docs = {};            // "counts/<id>" | "prep/<id>" -> data | null (missing) ; undefined = loading
+const drafts = {};          // count path -> {itemId: string}
+const prepQty = {};         // prep path -> {itemId: string}
+let view = {tab:"today", date: ymd(new Date()), step: null};
+let pendingDelete = null;
+let pendingLogout = false;
+let connWarn = false;
+let loginError = "";
+let renderQueued = false;
+let channel = null;
+let dayToken = 0;
+
+/* ---------- utils ---------- */
+function ymd(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")}
+function parseYmd(s){const p=s.split("-").map(Number);return new Date(p[0],p[1]-1,p[2])}
+function addDays(s,n){const d=parseYmd(s);d.setDate(d.getDate()+n);return ymd(d)}
+function md(s){const d=parseYmd(s);return (d.getMonth()+1)+"/"+d.getDate()+"("+WD[d.getDay()]+")"}
+function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function num(v){if(v==null||v==="")return null;const n=parseFloat(String(v).replace(/[^\d.\-]/g,""));return isFinite(n)?n:null}
+function fmt(n){if(n==null)return "—";const r=Math.round(n*100)/100;return String(r)}
+function nz(n,d){n=typeof n==="string"?num(n):n;return typeof n==="number"&&isFinite(n)?n:d}
+function countPath(date,meal){return "counts/"+date+"_"+meal}
+function prepPath(date,meal){return "prep/"+date+"_"+meal}
+function idOf(path){return path.split("/")[1]}
+function toast(msg){const t=document.getElementById("toast");t.textContent=msg;t.hidden=false;clearTimeout(toast._t);toast._t=setTimeout(()=>{t.hidden=true},2800)}
+function lsGet(k){try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}}
+function lsSet(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
+function configured(){ return !!(cfg.supabaseUrl && cfg.supabaseAnonKey) && !/YOUR_/.test(cfg.supabaseUrl+cfg.supabaseAnonKey); }
+function ready(){ return !!(sb && session); }
+function must(res){ if(res && res.error) throw res.error; return res; }
+
+/* ---------- Japanese public holidays (祝日法, 2020年以降のルール) ---------- */
+const holCache = {};
+function nthMonday(y, m, n){ const d=new Date(y,m-1,1); const first=(8-d.getDay())%7+1; return first+(n-1)*7; }
+function equinox(y, base){ return Math.floor(base + 0.242194*(y-1980) - Math.floor((y-1980)/4)); }
+function holidaysOf(y){
+  if(holCache[y]) return holCache[y];
+  const h = {};
+  const put=(m,d,name)=>{ h[ymd(new Date(y,m-1,d))]=name; };
+  put(1,1,"元日"); put(1,nthMonday(y,1,2),"成人の日"); put(2,11,"建国記念の日"); put(2,23,"天皇誕生日");
+  put(3,equinox(y,20.8431),"春分の日"); put(4,29,"昭和の日"); put(5,3,"憲法記念日"); put(5,4,"みどりの日"); put(5,5,"こどもの日");
+  put(7,nthMonday(y,7,3),"海の日"); put(8,11,"山の日"); put(9,nthMonday(y,9,3),"敬老の日"); put(9,equinox(y,23.2488),"秋分の日");
+  put(10,nthMonday(y,10,2),"スポーツの日"); put(11,3,"文化の日"); put(11,23,"勤労感謝の日");
+  Object.keys(h).forEach(k=>{ const mid=addDays(k,1), nx=addDays(k,2);
+    if(h[nx] && !h[mid] && parseYmd(mid).getDay()!==0) h[mid]="国民の休日"; });
+  Object.keys(h).sort().forEach(k=>{ if(parseYmd(k).getDay()===0){ let d=addDays(k,1); while(h[d]) d=addDays(d,1); h[d]="振替休日"; } });
+  return holCache[y]=h;
+}
+function holidayName(date){ const y=+date.slice(0,4); return holidaysOf(y)[date] || holidaysOf(y-1)[date] || null; }
+
+function dayType(date){
+  const ov = settings.overrides && settings.overrides[date];
+  if(ov==="pre"||ov==="weekday") return {type:ov, manual:true, why:"手動"};
+  const wd = parseYmd(date).getDay();
+  if((settings.preWeekdays||[]).includes(wd)) return {type:"pre", manual:false, why:WD[wd]+"曜"};
+  const next = holidayName(addDays(date,1));
+  if(settings.holidayEve!==false && next) return {type:"pre", manual:false, why:"明日は"+next};
+  return {type:"weekday", manual:false, why:"自動"};
+}
+
+/* the priority + quantity engine */
+function judge(item, stock, type){
+  const th = nz(type==="pre"?item.thPre:item.thWeekday, 0);
+  if(stock==null) return {th, stock:null, level:"unk", need:null, score:0, ratio:null};
+  const short = Math.max(0, th - stock);
+  let need = short;
+  const batch = nz(item.batch,0);
+  if(short>0 && batch>0) need = Math.ceil(short/batch - 1e-9)*batch;
+  const ratio = th>0 ? stock/th : 1;
+  const weight = Math.min(5, Math.max(1, nz(item.weight,3)));
+  const score = th>0 ? Math.max(0,1-ratio)*weight : 0;
+  let level;
+  if(short<=0) level="ok";
+  else if(ratio<=settings.emptyRatio || score>=settings.hiScore) level="high";
+  else if(score>=settings.midScore) level="mid";
+  else level="low";
+  return {th, stock, level, need, score, ratio, short};
+}
+
+/* ---------- writes: one at a time per record ---------- */
+const chains = {};
+function write(key, fn){
+  const p = (chains[key]||Promise.resolve()).then(fn).then(must).catch(onWriteErr);
+  chains[key] = p.catch(()=>{});
+  return p;
+}
+function onWriteErr(e){
+  const status = e && (e.status || e.code);
+  if(!navigator.onLine) toast("オフラインのため保存できませんでした。通信が戻ったらもう一度");
+  else if(status===401 || status==="PGRST301" || status==="42501") toast("ログインの期限が切れました。もう一度ログインしてください");
+  else toast("保存に失敗しました（"+(e && e.message ? e.message : "通信エラー")+"）");
+  refreshAll();
+  throw e;
+}
+
+/* ---------- reads ---------- */
+function rowToItem(r){
+  return {id:r.id, name:r.name, cat:r.cat, unit:r.unit, weight:r.weight, thWeekday:r.th_weekday, thPre:r.th_pre,
+          batch:r.batch, step:r.step, order:r.sort, sample:r.sample};
+}
+async function loadItems(){
+  const {data, error} = await sb.from("items").select("*").order("sort", {ascending:true});
+  if(error) throw error;
+  items = (data||[]).map(rowToItem).sort((a,b)=>nz(a.order,0)-nz(b.order,0));
+}
+async function loadSettings(){
+  const {data, error} = await sb.from("settings").select("data").eq("id","main").maybeSingle();
+  if(error) throw error;
+  settings = Object.assign({}, DEFAULT_SETTINGS, data && data.data ? data.data : {});
+}
+async function loadDay(){
+  const token = ++dayToken;
+  const d = view.date, prev = addDays(d,-1);
+  const cIds = [prev+"_dinner", d+"_lunch", d+"_dinner"];
+  const pIds = [d+"_lunch", d+"_dinner"];
+  const [c, p] = await Promise.all([
+    sb.from("counts").select("*").in("id", cIds),
+    sb.from("prep").select("*").in("id", pIds)
+  ]);
+  if(c.error) throw c.error;
+  if(p.error) throw p.error;
+  if(token!==dayToken) return;          // the day changed while loading
+  cIds.forEach(id=>{ const r=(c.data||[]).find(x=>x.id===id); docs["counts/"+id] = r ? {date:r.day, meal:r.meal, values:r.vals||{}, savedAt:r.saved_at} : null; });
+  pIds.forEach(id=>{ const r=(p.data||[]).find(x=>x.id===id); docs["prep/"+id] = r ? {date:r.day, meal:r.meal, done:r.done||{}} : null; });
+}
+async function guarded(fn){
+  try{ await fn(); connWarn=false; }
+  catch(e){ connWarn=true; if(e && (e.status===401 || e.code==="PGRST301")) await sb.auth.refreshSession().catch(()=>{}); }
+}
+let refreshTimer = null;
+function refreshSoon(which){
+  refreshSoon.pending = Object.assign(refreshSoon.pending||{}, {[which]:true});
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(async ()=>{
+    const p = refreshSoon.pending; refreshSoon.pending = {};
+    if(!ready()) return;
+    await guarded(async ()=>{
+      const jobs=[];
+      if(p.items) jobs.push(loadItems());
+      if(p.settings) jobs.push(loadSettings());
+      if(p.day) jobs.push(loadDay());
+      await Promise.all(jobs);
+    });
+    queueRender();
+  }, 250);
+}
+function refreshAll(){ refreshSoon("items"); refreshSoon("settings"); refreshSoon("day"); }
+
+async function startData(){
+  itemsLoaded = false; render();
+  await guarded(()=>Promise.all([loadItems(), loadSettings(), loadDay()]));
+  itemsLoaded = true;
+  queueRender(true);
+  if(channel) sb.removeChannel(channel);
+  channel = sb.channel("shikomi-board")
+    .on("postgres_changes", {event:"*", schema:"public", table:"items"},    ()=>refreshSoon("items"))
+    .on("postgres_changes", {event:"*", schema:"public", table:"settings"}, ()=>refreshSoon("settings"))
+    .on("postgres_changes", {event:"*", schema:"public", table:"counts"},   ()=>refreshSoon("day"))
+    .on("postgres_changes", {event:"*", schema:"public", table:"prep"},     ()=>refreshSoon("day"))
+    .subscribe();
+}
+function stopData(){
+  if(channel && sb) sb.removeChannel(channel);
+  channel = null; items = []; itemsLoaded = false;
+  Object.keys(docs).forEach(k=>delete docs[k]);
+}
+
+async function boot(){
+  if(!configured() || !window.supabase){ authChecked = true; render(); return; }
+  sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {auth:{persistSession:true, autoRefreshToken:true}});
+  const {data} = await sb.auth.getSession();
+  session = data ? data.session : null;
+  authChecked = true;
+  sb.auth.onAuthStateChange((_ev, s)=>{
+    const was = !!session; session = s;
+    if(!!s !== was){ if(s) startData(); else { stopData(); render(); } }
+  });
+  if(session) startData(); else render();
+}
+
+function changeDay(){
+  if(!ready()) return;
+  render();
+  guarded(loadDay).then(()=>queueRender(true));
+}
+
+function saveSettings(patch){
+  settings = Object.assign({}, settings, patch);
+  queueRender(true);
+  if(!ready()) return;
+  const body = {preWeekdays:settings.preWeekdays, holidayEve:settings.holidayEve!==false, overrides:settings.overrides,
+                hiScore:settings.hiScore, midScore:settings.midScore, emptyRatio:settings.emptyRatio};
+  write("settings", ()=>sb.from("settings").upsert({id:"main", data:body, updated_at:new Date().toISOString()})).catch(()=>{});
+}
+
+/* ---------- step helpers ---------- */
+function autoStep(){
+  const now = new Date(), m = now.getHours()*60+now.getMinutes();
+  let i = m < 14*60+30 ? 0 : m < 16*60 ? 1 : m < 20*60+30 ? 2 : 3;
+  const s = STEPS[i];
+  if(s.kind==="count" && docs[countPath(view.date,s.meal)] && i<3) i++;
+  return STEPS[i].key;
+}
+function stepInfo(key){ return STEPS.find(s=>s.key===key) || STEPS[0]; }
+function stockSource(step){
+  // lunch prep uses last night's 21:00 count, dinner prep uses today's 15:00 count
+  if(step.meal==="lunch") return {path:countPath(addDays(view.date,-1),"dinner"), date:addDays(view.date,-1), step:"count-dinner", label:"前日 21:00"};
+  return {path:countPath(view.date,"lunch"), date:view.date, step:"count-lunch", label:"本日 15:00"};
+}
+function stepStatus(step){
+  if(step.kind==="count"){ const d=docs[countPath(view.date,step.meal)]; return d ? {t:"入力済",c:"done"} : {t:"未入力",c:""}; }
+  const src = docs[stockSource(step).path];
+  if(!src) return {t:"在庫待ち",c:""};
+  const dt = dayType(view.date).type;
+  const needed = items.filter(it=>{const j=judge(it, num(src.values&&src.values[it.id]), dt);return j.level!=="ok"&&j.level!=="unk";});
+  const done = (docs[prepPath(view.date,step.meal)]||{}).done||{};
+  const n = needed.filter(it=>done[it.id]).length;
+  if(needed.length===0) return {t:"仕込み不要",c:"done"};
+  return n>=needed.length ? {t:"完了",c:"done"} : {t:n+"/"+needed.length,c:""};
+}
+
+/* ---------- render ---------- */
+function editingInMain(){
+  const a = document.activeElement;
+  return a && a.closest && a.closest("#main") && (a.tagName==="INPUT"||a.tagName==="SELECT");
+}
+function queueRender(force){
+  if(renderQueued && !force) return;
+  if(!force && editingInMain()){ renderQueued=true; return; } // finish on focusout
+  render();
+}
+document.addEventListener("focusout", ()=>{ setTimeout(()=>{ if(renderQueued && !editingInMain()){ renderQueued=false; render(); } }, 0); });
+
+function render(){
+  renderQueued=false;
+  const main = document.getElementById("main");
+  const tabs = document.getElementById("tabs");
+  if(!authChecked){ return; }
+  if(!configured() || !window.supabase){ tabs.hidden=true; main.innerHTML = renderSetup(); return; }
+  if(!session){ tabs.hidden=true; main.innerHTML = renderLogin(); return; }
+  tabs.hidden=false;
+  document.querySelectorAll(".tabs button").forEach(b=>b.setAttribute("aria-selected", String(b.dataset.tab===view.tab)));
+  let h = "";
+  if(connWarn) h += `<div class="banner warn"><b>データを読み込めませんでした</b><span>Wi-Fiを確認してください。</span><button class="btn" data-act="reload">もう一度読み込む</button></div>`;
+  if(!itemsLoaded){ main.innerHTML = h + `<div class="empty-state"><b>読み込み中…</b>仕込み食材と在庫を読み込んでいます。</div>`; return; }
+  if(view.tab==="today") h += renderToday();
+  else if(view.tab==="items") h += renderItems();
+  else h += renderRules();
+  main.innerHTML = h;
+}
+
+function renderSetup(){
+  const noLib = configured() && !window.supabase;
+  return `<div class="gate">
+    <h2>${noLib?"接続ライブラリを読み込めませんでした":"初期設定が必要です"}</h2>
+    ${noLib?`<p class="help">インターネットに接続してから、ページを再読み込みしてください。</p>`:
+    `<p class="help">データの保存先（Supabase）がまだ設定されていません。管理者の方は README の手順で設定してください。</p>
+    <ol class="help"><li>Supabase でプロジェクトを作り、<code>supabase/schema.sql</code> を実行する</li>
+    <li><code>config.js</code> に Project URL と anon key を書く</li><li>GitHub に置き直して、このページを再読み込みする</li></ol>`}
+  </div>`;
+}
+function renderLogin(){
+  const saved = lsGet("shikomi:lastEmail") || "";
+  return `<div class="gate">
+    <h2>店舗アカウントでログイン</h2>
+    <p class="help">一度ログインすると、このiPadではログインしたままになります。</p>
+    <form id="login" autocomplete="on">
+      <label for="login-email">メールアドレス<input id="login-email" name="email" type="email" autocomplete="username" required value="${esc(saved)}"></label>
+      <label for="login-pass">パスワード<input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
+      ${loginError?`<p class="err">${esc(loginError)}</p>`:""}
+      <button class="btn primary" type="submit" id="login-btn">ログイン</button>
+    </form>
+  </div>`;
+}
+
+function renderToday(){
+  if(!view.step) view.step = autoStep();
+  const today = ymd(new Date());
+  const dt = dayType(view.date);
+  let h = `<div class="daybar">
+    <button class="btn" data-act="day" data-n="-1" aria-label="前の日">‹ 前日</button>
+    <span class="date num">${esc(md(view.date))}${holidayName(view.date)?`<span class="holname">${esc(holidayName(view.date))}</span>`:""}</span>
+    <button class="btn" data-act="day" data-n="1" aria-label="次の日">翌日 ›</button>
+    ${view.date!==today?`<button class="btn" data-act="today">今日に戻る</button>`:""}
+    <button class="daytype ${dt.type==="pre"?"pre":""}" data-act="toggleDay" title="タップで平日／休日前を切り替え">${dt.type==="pre"?"休日前":"平日"}の閾値<small>${esc(dt.why)}</small></button>
+  </div>`;
+  const autoKey = view.date===today ? autoStep() : null;
+  h += `<div class="rail" role="tablist" aria-label="今日のタイミング">`;
+  STEPS.forEach(s=>{
+    const st = stepStatus(s);
+    const isNow = s.key===autoKey;
+    h += `<button class="ticket kind-${s.kind}" role="tab" data-act="step" data-key="${s.key}" aria-current="${s.key===view.step}">
+      <span class="st ${isNow&&st.c!=="done"?"now":st.c}">${isNow&&st.c!=="done"?"いま":esc(st.t)}</span>
+      <span class="t num">${s.time}</span><span class="l">${esc(s.label)}</span>
+      <span class="s">${s.kind==="prep"?"足りない分を仕込む":"残っている量を入力"}${isNow&&st.c!=="done"?" ・ "+esc(st.t):""}</span>
+    </button>`;
+  });
+  h += `</div>`;
+  if(!items.length){
+    return h + `<div class="empty-state"><b>仕込み食材がまだ登録されていません</b>「食材と閾値」で食材ごとに平日・休日前の閾値と重みを登録すると、ここに必要な仕込み量と優先度が出ます。<button class="btn primary" data-act="tab" data-tab="items">食材を登録する</button></div>`;
+  }
+  const step = stepInfo(view.step);
+  return h + (step.kind==="prep" ? renderPrep(step, dt.type) : renderCount(step, dt.type));
+}
+
+function renderPrep(step, type){
+  const src = stockSource(step);
+  const srcDoc = docs[src.path];
+  const pPath = prepPath(view.date, step.meal);
+  const done = ((docs[pPath]||{}).done)||{};
+  const qtyDraft = prepQty[pPath]||{};
+  const rows = items.map(it=>{
+    const stock = srcDoc && srcDoc.values ? num(srcDoc.values[it.id]) : null;
+    return {it, j:judge(it, stock, type)};
+  });
+  rows.sort((a,b)=>LV[a.j.level].rank-LV[b.j.level].rank || b.j.score-a.j.score || nz(a.it.order,0)-nz(b.it.order,0));
+  const active = rows.filter(r=>r.j.level!=="ok");
+  const ok = rows.filter(r=>r.j.level==="ok");
+  const cnt = k=>rows.filter(r=>r.j.level===k).length;
+  const doneN = active.filter(r=>done[r.it.id]).length;
+
+  let h = `<section class="sec-head"><h2>${step.time} ${esc(step.label)}</h2>
+    <span class="sub">在庫は ${esc(src.label)} の入力値 ・ ${type==="pre"?"休日前":"平日"}の閾値で計算</span></section>`;
+  if(srcDoc===undefined) h += `<div class="banner">在庫を読み込み中…</div>`;
+  else if(!srcDoc) h += `<div class="banner warn"><b>${esc(md(src.date))} ${src.label.slice(-5)} の在庫が未入力です</b><span>在庫が分からないため必要量を出せません。閾値を目安に仕込むか、先に在庫を入力してください。</span><button class="btn primary" data-act="goto" data-date="${src.date}" data-key="${src.step}">在庫を入力する</button></div>`;
+  h += `<div class="summary">
+    <span class="pill lv-high">高 ${cnt("high")}</span><span class="pill lv-mid">中 ${cnt("mid")}</span><span class="pill lv-low">低 ${cnt("low")}</span>
+    ${cnt("unk")?`<span class="pill lv-unk">在庫不明 ${cnt("unk")}</span>`:""}<span class="pill lv-ok">足りている ${ok.length}</span>
+    <span class="pill lv-done">仕込み済 ${doneN}/${active.length}</span></div>`;
+  if(active.length){
+    h += `<div class="list">` + active.map(r=>prepRow(r, done, qtyDraft, pPath)).join("") + `</div>`;
+  } else if(srcDoc){
+    h += `<div class="empty-state"><b>すべて閾値を満たしています</b>この回は追加の仕込みは不要です。</div>`;
+  }
+  if(ok.length){
+    h += `<details class="okgrp"><summary>足りている食材 ${ok.length}件</summary><div class="list">` + ok.map(r=>prepRow(r, done, qtyDraft, pPath)).join("") + `</div></details>`;
+  }
+  return h;
+}
+
+function prepRow(r, done, qtyDraft, pPath){
+  const it=r.it, j=r.j, lv=LV[j.level], d=done[it.id];
+  const unit = esc(it.unit||"");
+  const pct = j.stock==null||!j.th ? 0 : Math.min(100, Math.round(j.stock/j.th*100));
+  const defQty = d ? d.qty : (it.id in qtyDraft ? qtyDraft[it.id] : (j.need!=null && j.need>0 ? fmt(j.need) : ""));
+  return `<div class="row b-${j.level} ${d?"is-done":""}">
+    <div class="lvchip lv-${j.level}" title="優先度スコア ${fmt(j.score)}">${lv.t}<small>${lv.s}</small></div>
+    <div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}<span class="cat">${esc(it.cat||"")}${it.cat?" ・ ":""}重み ${nz(it.weight,3)}</span></div>
+    <div class="gauge"><span class="nums num">在庫 <b>${j.stock==null?"未入力":fmt(j.stock)}</b> / 閾値 ${fmt(j.th)} ${unit}</span><span class="bar"><i style="width:${pct}%"></i></span></div>
+    <div class="needc"><span class="need num"><span class="lbl">必要量</span>${j.need==null?fmt(j.th):fmt(j.need)}<small>${unit}${j.need==null?" (目安)":""}</small></span></div>
+    <div class="act">
+      <input class="qty num" id="pq-${esc(it.id)}" inputmode="decimal" aria-label="${esc(it.name)}の仕込み量" data-act="pqty" data-id="${esc(it.id)}" data-path="${esc(pPath)}" value="${esc(defQty)}" placeholder="量">
+      <button class="check" data-act="done" data-id="${esc(it.id)}" data-path="${esc(pPath)}" aria-pressed="${!!d}">${d?"✓ 仕込み済":"仕込んだ"}</button>
+    </div>
+  </div>`;
+}
+
+function renderCount(step, type){
+  const path = countPath(view.date, step.meal);
+  const saved = docs[path];
+  const draft = drafts[path];
+  const vals = it => draft && it.id in draft ? draft[it.id] : (saved && saved.values && saved.values[it.id]!=null ? fmt(num(saved.values[it.id])) : "");
+  const groups = {};
+  items.forEach(it=>{ const c=it.cat||"その他"; (groups[c]=groups[c]||[]).push(it); });
+  const missing = items.filter(it=>vals(it)==="").length;
+  const next = step.meal==="lunch" ? "本日 17:00 のディナー仕込み" : "翌日 10:00 のランチ仕込み";
+  let h = `<section class="sec-head"><h2>${step.time} ${esc(step.label)}</h2>
+    <span class="sub">いま残っている量を入力 ・ この値が${next}の在庫になります</span></section>`;
+  if(saved && saved.savedAt) h += `<div class="banner"><span>保存済み：${esc(new Date(saved.savedAt).toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"}))}。直して「保存」すると上書きします。</span></div>`;
+  Object.keys(groups).forEach(c=>{
+    h += `<div class="cgroup"><h3>${esc(c)}</h3><div class="list">` + groups[c].map(it=>{
+      const v = vals(it);
+      const th = type==="pre"?it.thPre:it.thWeekday;
+      return `<div class="crow ${v===""?"empty":""}">
+        <div><div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}</div><div class="ref num">閾値 ${fmt(nz(th,0))} ${esc(it.unit||"")}（${type==="pre"?"休日前":"平日"}）</div></div>
+        <div class="stepper">
+          <button data-act="inc" data-id="${esc(it.id)}" data-path="${esc(path)}" data-n="-1" aria-label="${esc(it.name)}を減らす">−</button>
+          <input class="num" id="cv-${esc(it.id)}" inputmode="decimal" data-act="cval" data-id="${esc(it.id)}" data-path="${esc(path)}" value="${esc(v)}" placeholder="—" aria-label="${esc(it.name)}の在庫">
+          <button data-act="inc" data-id="${esc(it.id)}" data-path="${esc(path)}" data-n="1" aria-label="${esc(it.name)}を増やす">＋</button>
+          <span class="u">${esc(it.unit||"")}</span>
+        </div></div>`;
+    }).join("") + `</div></div>`;
+  });
+  const dirty = !!draft && Object.keys(draft).length>0;
+  h += `<div class="savebar"><span class="msg" id="savemsg">${dirty?"<b>未保存の入力があります</b>":(saved?"保存済み":"まだ保存していません")} ・ 未入力 ${missing}件</span>
+    <button class="btn primary" data-act="saveCount" data-path="${esc(path)}" data-meal="${step.meal}">在庫を保存</button></div>`;
+  return h;
+}
+
+function renderItems(){
+  let h = `<section class="sec-head"><h2>食材と閾値</h2><span class="sub">変更は入力欄から離れた時点で保存されます</span></section>
+  <p class="help">閾値＝その営業の前に用意しておきたい量。平日と休日前で別々に設定します。重みは 1〜5（5 が欠けると一番困る食材）。仕込み単位を入れると、必要量をその単位で切り上げます（例：1回で 2kg 作るなら 2）。</p>`;
+  if(!items.length) h += `<div class="empty-state"><b>まだ食材がありません</b>下の「食材を追加」から登録してください。</div>`;
+  else {
+    h += `<div class="tablewrap"><table class="ed"><thead><tr>
+      <th>並び</th><th style="min-width:160px">食材名</th><th>分類</th><th>単位</th><th>重み</th><th>平日 閾値</th><th>休日前 閾値</th><th>仕込み単位</th><th>入力の刻み</th><th></th></tr></thead><tbody>`;
+    items.forEach((it,i)=>{
+      const f=(k,cls,extra)=>`<input id="ed-${esc(it.id)}-${k}" class="${cls||""}" data-act="edit" data-id="${esc(it.id)}" data-k="${k}" value="${esc(it[k]==null?"":it[k])}" ${extra||""} aria-label="${k}">`;
+      h += `<tr>
+        <td><div class="ord"><button data-act="move" data-i="${i}" data-n="-1" aria-label="上へ" ${i===0?"disabled":""}>↑</button><button data-act="move" data-i="${i}" data-n="1" aria-label="下へ" ${i===items.length-1?"disabled":""}>↓</button></div></td>
+        <td>${f("name")}</td><td>${f("cat")}</td><td style="width:84px">${f("unit")}</td>
+        <td style="width:80px"><select id="ed-${esc(it.id)}-weight" data-act="edit" data-id="${esc(it.id)}" data-k="weight" aria-label="重み">${[1,2,3,4,5].map(w=>`<option value="${w}" ${nz(it.weight,3)===w?"selected":""}>${w}</option>`).join("")}</select></td>
+        <td style="width:96px">${f("thWeekday","n num",'inputmode="decimal"')}</td><td style="width:96px">${f("thPre","n num",'inputmode="decimal"')}</td>
+        <td style="width:96px">${f("batch","n num",'inputmode="decimal" placeholder="なし"')}</td><td style="width:90px">${f("step","n num",'inputmode="decimal" placeholder="1"')}</td>
+        <td><button class="del ${pendingDelete===it.id?"arm":""}" data-act="del" data-id="${esc(it.id)}" aria-label="削除">${pendingDelete===it.id?"削除する":"✕"}</button></td></tr>`;
+    });
+    h += `</tbody></table></div>`;
+  }
+  h += `<div class="daybar"><button class="btn primary" data-act="addItem">＋ 食材を追加</button>
+    ${items.some(i=>i.sample)?`<button class="btn" data-act="delSamples">「例」の食材をまとめて削除</button>`:""}</div>`;
+  return h;
+}
+
+function renderRules(){
+  const pre = settings.preWeekdays||[];
+  const ov = Object.keys(settings.overrides||{}).filter(d=>d>=addDays(ymd(new Date()),-7)).sort();
+  let h = `<section class="sec-head"><h2>曜日・優先度</h2></section>
+  <div class="card"><h3>「休日前」として扱う曜日</h3>
+    <p class="help">選んだ曜日は休日前の閾値で計算します。祝日の前日は下の設定で自動判定します。臨時休業の前日や年末年始などは、「今日の仕込み」画面の「平日／休日前」ボタンで日ごとに切り替えられます。</p>
+    <div class="wkchips">${WD.map((w,i)=>`<button data-act="wk" data-i="${i}" aria-pressed="${pre.includes(i)}">${w}</button>`).join("")}</div>
+    <button class="toggle" data-act="holEve" aria-pressed="${settings.holidayEve!==false}"><span class="box">${settings.holidayEve!==false?"✓":""}</span>翌日が祝日（振替休日・国民の休日を含む）の日も休日前にする</button>
+    ${settings.holidayEve!==false?(()=>{ const t=ymd(new Date()); const list=[]; for(let i=1;i<=120&&list.length<8;i++){ const d=addDays(t,i), n=holidayName(d); if(n) list.push([d,n]); }
+      return `<h3>これからの祝日と休日前になる日</h3><ul class="hollist">${list.map(([d,n])=>`<li><span class="num">${esc(md(d))}</span><b>${esc(n)}</b><span class="eve num">前日 ${esc(md(addDays(d,-1)))}</span></li>`).join("")}</ul>`; })():""}
+    ${ov.length?`<h3>日ごとの手動設定</h3><div class="ovlist">${ov.map(d=>`<div><span class="num">${esc(md(d))}</span><span class="pill ${settings.overrides[d]==="pre"?"lv-mid":"lv-ok"}">${settings.overrides[d]==="pre"?"休日前":"平日"}</span><button class="btn" data-act="clearOv" data-date="${d}">自動に戻す</button></div>`).join("")}</div>`:""}
+  </div>
+  <div class="card"><h3>優先度の決め方</h3>
+    <p class="help">残り具合（在庫÷閾値）と食材の重みからスコアを出し、高・中・低に分けます。在庫が閾値以上なら「足りている」です。</p>
+    <div class="formula">不足率   = 1 − 在庫 ÷ 閾値
+スコア   = 不足率 × 重み(1〜5)
+高       : 在庫 ÷ 閾値 ≦ ${fmt(settings.emptyRatio)}  または  スコア ≧ ${fmt(settings.hiScore)}
+中       : スコア ≧ ${fmt(settings.midScore)}
+低       : それ以外で不足あり
+必要量   = 閾値 − 在庫（仕込み単位があれば切り上げ）</div>
+    <div class="fields">
+      <label>高：残りがこの割合以下 <input class="num" id="r-empty" inputmode="decimal" data-act="rule" data-k="emptyRatio" value="${fmt(settings.emptyRatio)}"></label>
+      <label>高：スコアがこれ以上 <input class="num" id="r-hi" inputmode="decimal" data-act="rule" data-k="hiScore" value="${fmt(settings.hiScore)}"></label>
+      <label>中：スコアがこれ以上 <input class="num" id="r-mid" inputmode="decimal" data-act="rule" data-k="midScore" value="${fmt(settings.midScore)}"></label>
+    </div>
+    <p class="help">例：重み5で在庫が閾値の60% → 不足率0.4 × 5 = 2.0 →「中」。重み1でも在庫が閾値の25%以下なら「高」。</p>
+  </div>
+  <div class="card"><h3>このiPadのログイン</h3>
+    <p class="help">ログイン中：${esc(session && session.user ? session.user.email : "")}</p>
+    <div><button class="btn ${pendingLogout?"danger":""}" data-act="logout">${pendingLogout?"本当にログアウトする":"ログアウト"}</button></div>
+  </div>`;
+  return h;
+}
+
+/* ---------- events ---------- */
+document.addEventListener("submit", async e=>{
+  if(e.target.id!=="login") return;
+  e.preventDefault();
+  const email = document.getElementById("login-email").value.trim();
+  const password = document.getElementById("login-pass").value;
+  const btn = document.getElementById("login-btn");
+  btn.disabled = true; btn.textContent = "ログイン中…";
+  const {error} = await sb.auth.signInWithPassword({email, password});
+  if(error){
+    loginError = /invalid/i.test(error.message) ? "メールアドレスかパスワードが違います" : (navigator.onLine ? "ログインできませんでした（"+error.message+"）" : "オフラインです。通信を確認してください");
+    render();
+  } else { loginError = ""; lsSet("shikomi:lastEmail", email); }
+});
+
+document.addEventListener("click", e=>{
+  const b = e.target.closest("[data-act],[data-tab]");
+  if(!b || b.closest("#login")) return;
+  const act = b.dataset.act;
+  if(b.closest(".tabs") || act==="tab"){ view.tab=b.dataset.tab; pendingDelete=null; pendingLogout=false; render(); window.scrollTo(0,0); return; }
+  if(act==="reload"){ refreshAll(); return; }
+  if(act==="day"){ view.date=addDays(view.date, +b.dataset.n); view.step=null; changeDay(); return; }
+  if(act==="today"){ view.date=ymd(new Date()); view.step=null; changeDay(); return; }
+  if(act==="goto"){ view.date=b.dataset.date; view.step=b.dataset.key; changeDay(); window.scrollTo(0,0); return; }
+  if(act==="step"){ view.step=b.dataset.key; render(); return; }
+  if(act==="toggleDay"){
+    const cur = dayType(view.date), ovs = Object.assign({}, settings.overrides||{});
+    if(cur.manual) delete ovs[view.date]; else ovs[view.date] = cur.type==="pre"?"weekday":"pre";
+    saveSettings({overrides:ovs}); return;
+  }
+  if(act==="holEve"){ saveSettings({holidayEve: settings.holidayEve===false}); return; }
+  if(act==="clearOv"){ const ovs=Object.assign({},settings.overrides); delete ovs[b.dataset.date]; saveSettings({overrides:ovs}); return; }
+  if(act==="wk"){ const i=+b.dataset.i; let p=(settings.preWeekdays||[]).slice(); p = p.includes(i)?p.filter(x=>x!==i):p.concat(i).sort(); saveSettings({preWeekdays:p}); return; }
+  if(act==="logout"){
+    if(!pendingLogout){ pendingLogout=true; render(); return; }
+    pendingLogout=false; sb.auth.signOut(); return;
+  }
+  if(act==="done") return togglePrep(b.dataset.path, b.dataset.id);
+  if(act==="inc"){
+    const it = items.find(x=>x.id===b.dataset.id); const path=b.dataset.path;
+    const inp = document.getElementById("cv-"+b.dataset.id);
+    const step = nz(it&&it.step,0) || 1;
+    const v = Math.max(0, (num(inp.value)||0) + step*(+b.dataset.n));
+    inp.value = fmt(v); setDraft(path, b.dataset.id, inp.value); return;
+  }
+  if(act==="saveCount") return saveCount(b.dataset.path, b.dataset.meal);
+  if(act==="addItem") return addItem();
+  if(act==="move") return moveItem(+b.dataset.i, +b.dataset.n);
+  if(act==="del"){
+    if(pendingDelete!==b.dataset.id){ pendingDelete=b.dataset.id; render(); return; }
+    pendingDelete=null; const id=b.dataset.id;
+    items = items.filter(x=>x.id!==id); render();
+    write("items/"+id, ()=>sb.from("items").delete().eq("id", id)).then(()=>toast("削除しました")).catch(()=>{});
+    return;
+  }
+  if(act==="delSamples"){
+    if(!b.classList.contains("danger")){ b.classList.add("danger"); b.textContent="本当に「例」をすべて削除する"; return; }
+    items = items.filter(x=>!x.sample); render();
+    write("items/samples", ()=>sb.from("items").delete().eq("sample", true)).then(()=>toast("例の食材を削除しました")).catch(()=>{});
+    return;
+  }
+});
+
+document.addEventListener("input", e=>{
+  const t = e.target;
+  if(t.dataset.act==="cval") setDraft(t.dataset.path, t.dataset.id, t.value);
+  if(t.dataset.act==="pqty"){ (prepQty[t.dataset.path]=prepQty[t.dataset.path]||{})[t.dataset.id]=t.value; }
+});
+document.addEventListener("change", e=>{
+  const t = e.target;
+  if(t.dataset.act==="edit") return editItem(t.dataset.id, t.dataset.k, t.value);
+  if(t.dataset.act==="rule"){ const v=num(t.value); if(v!=null&&v>=0) saveSettings({[t.dataset.k]:v}); return; }
+  if(t.dataset.act==="pqty"){
+    const path=t.dataset.path, id=t.dataset.id, cur=((docs[path]||{}).done)||{};
+    if(cur[id]){ const done=Object.assign({},cur); done[id]=Object.assign({},cur[id],{qty:t.value}); writePrep(path, done); }
+  }
+});
+
+function setDraft(path, id, v){
+  (drafts[path]=drafts[path]||{})[id]=v;
+  lsSet("draft:"+path, drafts[path]);
+  const m = document.getElementById("savemsg");
+  if(m){ const left = items.filter(it=>{const x=document.getElementById("cv-"+it.id);return x&&x.value==="";}).length; m.innerHTML = "<b>未保存の入力があります</b> ・ 未入力 "+left+"件"; }
+  const row = document.getElementById("cv-"+id); if(row) row.closest(".crow").classList.toggle("empty", v==="");
+}
+function saveCount(path, meal){
+  if(!ready()) return;
+  const saved = docs[path], draft = drafts[path]||{};
+  const values = {};
+  items.forEach(it=>{
+    const raw = it.id in draft ? draft[it.id] : (saved&&saved.values ? saved.values[it.id] : null);
+    const v = num(raw); if(v!=null) values[it.id]=Math.max(0,v);
+  });
+  const id = idOf(path), date = id.split("_")[0], savedAt = new Date().toISOString();
+  write(path, ()=>sb.from("counts").upsert({id, day:date, meal, vals:values, saved_at:savedAt})).then(()=>{
+    docs[path] = {date, meal, values, savedAt};
+    delete drafts[path]; try{localStorage.removeItem("draft:"+path)}catch(e){}
+    toast("在庫を保存しました");
+    const idx = STEPS.findIndex(s=>s.key===view.step);
+    if(idx>=0 && idx<3){ view.step = STEPS[idx+1].key; }
+    render(); window.scrollTo(0,0);
+  }).catch(()=>{});
+}
+function writePrep(path, done){
+  docs[path] = Object.assign({}, docs[path]||{}, {done});
+  queueRender(true);
+  if(!ready()) return;
+  const parts = idOf(path).split("_");
+  write(path, ()=>sb.from("prep").upsert({id:idOf(path), day:parts[0], meal:parts[1], done, updated_at:new Date().toISOString()})).catch(()=>{});
+}
+function togglePrep(path, id){
+  const cur = Object.assign({}, ((docs[path]||{}).done)||{});
+  if(cur[id]) delete cur[id];
+  else { const inp=document.getElementById("pq-"+id); cur[id]={qty:inp?inp.value:"", at:new Date().toISOString()}; }
+  writePrep(path, cur);
+}
+function addItem(){
+  if(!ready()) return;
+  const order = items.reduce((m,i)=>Math.max(m,nz(i.order,0)),0)+1;
+  write("items/new", ()=>sb.from("items").insert({name:"新しい食材", cat:"", unit:"個", weight:3, th_weekday:10, th_pre:15, batch:null, step:1, sort:order}))
+    .then(()=>{ toast("追加しました。名前と閾値を入力してください"); refreshSoon("items"); }).catch(()=>{});
+}
+function editItem(id, k, raw){
+  if(!ready() || !ITEM_COLS[k]) return;
+  let v = raw;
+  if(["weight","thWeekday","thPre","batch","step"].includes(k)){ v = num(raw); if(v!=null&&v<0) v=0; }
+  if(k==="weight") v = Math.min(5, Math.max(1, Math.round(v||3)));
+  const it = items.find(x=>x.id===id); if(it){ it[k]=v; it.sample=false; }
+  write("items/"+id, ()=>sb.from("items").update({[ITEM_COLS[k]]:v, sample:false, updated_at:new Date().toISOString()}).eq("id", id)).catch(()=>{});
+}
+function moveItem(i, n){
+  const a=items[i], b=items[i+n]; if(!a||!b||!ready()) return;
+  const oa=nz(a.order,i), ob=nz(b.order,i+n), na = oa===ob? ob+n : ob, nb = oa;
+  a.order=na; b.order=nb; items.sort((x,y)=>nz(x.order,0)-nz(y.order,0)); render();
+  write("items/"+a.id, ()=>sb.from("items").update({sort:na}).eq("id", a.id)).catch(()=>{});
+  write("items/"+b.id, ()=>sb.from("items").update({sort:nb}).eq("id", b.id)).catch(()=>{});
+}
+
+/* ---------- clock, wake lock, online state ---------- */
+function tick(){ const d=new Date(); document.getElementById("clock").textContent=String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0"); }
+tick(); setInterval(tick, 20000);
+// roll over to the new day when the iPad is left open overnight
+let lastDay = ymd(new Date());
+setInterval(()=>{ const t=ymd(new Date()); if(t!==lastDay){ if(view.date===lastDay){ view.date=t; view.step=null; changeDay(); } lastDay=t; } }, 60000);
+
+let wakeOn=false, wakeLock=null;
+async function reqWake(){ try{ wakeLock = await navigator.wakeLock.request("screen"); return true; }catch(e){ return false; } }
+document.getElementById("wake").addEventListener("click", async e=>{
+  const b=e.currentTarget;
+  if(wakeOn){ wakeOn=false; try{wakeLock&&wakeLock.release()}catch(x){} b.setAttribute("aria-pressed","false"); b.textContent="画面を点けたままにする"; return; }
+  if(navigator.wakeLock && await reqWake()){ wakeOn=true; b.setAttribute("aria-pressed","true"); b.textContent="画面を点けたまま：オン"; }
+  else toast("この端末では使えません。iPadの「自動ロック」を「なし」にしてください");
+});
+document.addEventListener("visibilitychange", ()=>{
+  if(document.visibilityState!=="visible") return;
+  if(wakeOn) reqWake();
+  if(ready()) refreshAll();
+});
+function onlineState(){ document.getElementById("offline").hidden = navigator.onLine; }
+window.addEventListener("online", ()=>{ onlineState(); if(ready()) refreshAll(); });
+window.addEventListener("offline", onlineState);
+onlineState();
+
+/* restore unsaved count drafts */
+try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&k.indexOf("draft:")===0){ const v=lsGet(k); if(v) drafts[k.slice(6)]=v; } } }catch(e){}
+
+/* offline shell */
+if("serviceWorker" in navigator && location.protocol==="https:"){
+  window.addEventListener("load", ()=>{ navigator.serviceWorker.register("sw.js").catch(()=>{}); });
+}
+
+boot();
+})();
