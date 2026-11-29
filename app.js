@@ -14,7 +14,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "5（店舗・権限）";
+const APP_VERSION = "6（マスタ表示）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo"};
 
 /* ---------- state ---------- */
@@ -309,6 +309,7 @@ function render(){
   else if(view.tab==="items") h += renderItems();
   else h += renderRules();
   main.innerHTML = h;
+  main.querySelectorAll(".mf-memo textarea").forEach(fitTextarea);
 }
 
 function renderAccount(){
@@ -488,31 +489,34 @@ function renderCount(step, type){
 
 function renderItems(){
   let h = `<section class="sec-head"><h2>仕込み食材マスタ</h2><span class="sub">変更は入力欄から離れた時点で保存されます</span></section>
-  <p class="help">閾値＝その営業の前に用意しておきたい量。平日と休日前で別々に設定します。重みは 1〜5（5 が欠けると一番困る食材）。「1回の仕込み量」を入れた食材は、閾値を下回ったら何回分仕込むか（1回分・2回分…）で表示します（例：1回で 2kg 作るなら 2）。空欄の食材は、足りない量をそのまま表示します。</p>`;
+  <details class="help-d"><summary>各項目の意味</summary><dl class="help-dl">
+    <dt>平日 閾値 / 休日前 閾値</dt><dd>その営業の前に用意しておきたい量（単位の数）。</dd>
+    <dt>重み</dt><dd>1〜5。5 が欠けると一番困る食材。優先度の計算に使います。</dd>
+    <dt>1回の量</dt><dd>1回の仕込みで作る量。入れると「何回分仕込むか」で表示します（例：1回で 2kg 作るなら 2）。空欄なら足りない量をそのまま表示します。</dd>
+    <dt>刻み</dt><dd>在庫入力の ＋／− ボタン 1回で増減する量。</dd>
+  </dl></details>`;
   if(!items.length) h += `<div class="empty-state"><b>まだ食材がありません</b>下の「食材を追加」から登録してください。</div>`;
   else {
     h += `<div class="mcards">`;
     items.forEach((it,i)=>{
       const id = esc(it.id);
       const f=(k,label,cls,extra)=>`<label class="mf mf-${k}" for="ed-${id}-${k}"><span>${label}</span><input id="ed-${id}-${k}" class="${cls||""}" data-act="edit" data-id="${id}" data-k="${k}" value="${esc(it[k]==null?"":it[k])}" ${extra||""}></label>`;
-      const u = it.unit ? `（${esc(it.unit)}）` : "";
       h += `<div class="mcard">
-        <div class="mc-head">
+        <div class="mc-row">
           <div class="ord"><button data-act="move" data-i="${i}" data-n="-1" aria-label="${esc(it.name)}を上へ" ${i===0?"disabled":""}>↑</button><button data-act="move" data-i="${i}" data-n="1" aria-label="${esc(it.name)}を下へ" ${i===items.length-1?"disabled":""}>↓</button></div>
-          ${f("name","食材名")}
-          ${f("cat","分類","",'placeholder="例：スープ"')}
-          ${f("unit","単位","",'placeholder="例：L"')}
-          ${it.sample?`<span class="tag">例</span>`:""}
+          ${f("name","食材名"+(it.sample?" <em class=\"tag\">例</em>":""))}
+          <div class="mc-fields">
+          ${f("cat","分類","",'placeholder="スープ"')}
+          ${f("unit","単位","",'placeholder="L"')}
+          <label class="mf mf-weight" for="ed-${id}-weight"><span>重み</span><select id="ed-${id}-weight" data-act="edit" data-id="${id}" data-k="weight">${[1,2,3,4,5].map(w=>`<option value="${w}" ${nz(it.weight,3)===w?"selected":""}>${w}</option>`).join("")}</select></label>
+          ${f("thWeekday","平日 閾値","num",'inputmode="decimal"')}
+          ${f("thPre","休日前 閾値","num",'inputmode="decimal"')}
+          ${f("batch","1回の量","num",'inputmode="decimal" placeholder="—"')}
+          ${f("step","刻み","num",'inputmode="decimal" placeholder="1"')}
+          </div>
           <button class="del ${pendingDelete===it.id?"arm":""}" data-act="del" data-id="${id}" aria-label="${esc(it.name)}を削除">${pendingDelete===it.id?"削除する":"✕"}</button>
         </div>
-        <div class="mc-nums">
-          <label class="mf mf-weight" for="ed-${id}-weight"><span>重み</span><select id="ed-${id}-weight" data-act="edit" data-id="${id}" data-k="weight">${[1,2,3,4,5].map(w=>`<option value="${w}" ${nz(it.weight,3)===w?"selected":""}>${w}</option>`).join("")}</select></label>
-          ${f("thWeekday","平日の閾値"+u,"num",'inputmode="decimal"')}
-          ${f("thPre","休日前の閾値"+u,"num",'inputmode="decimal"')}
-          ${f("batch","1回の仕込み量"+u,"num",'inputmode="decimal" placeholder="決めない"')}
-          ${f("step","在庫入力の刻み","num",'inputmode="decimal" placeholder="1"')}
-        </div>
-        <label class="mf mf-memo" for="ed-${id}-memo"><span>メモ（仕込み画面に表示）</span><textarea id="ed-${id}-memo" data-act="edit" data-id="${id}" data-k="memo" rows="2" placeholder="例：前日に解凍する">${esc(it.memo||"")}</textarea></label>
+        <label class="mf mf-memo" for="ed-${id}-memo"><span>メモ</span><textarea id="ed-${id}-memo" data-act="edit" data-id="${id}" data-k="memo" rows="1" placeholder="仕込み画面に表示（例：前日に解凍する）">${esc(it.memo||"")}</textarea></label>
       </div>`;
     });
     h += `</div>`;
@@ -628,8 +632,10 @@ document.addEventListener("click", e=>{
   }
 });
 
+function fitTextarea(t){ t.style.height="auto"; t.style.height=(t.scrollHeight+2)+"px"; }
 document.addEventListener("input", e=>{
   const t = e.target;
+  if(t.matches && t.matches(".mf-memo textarea")) fitTextarea(t);
   if(t.dataset.act==="cval") setDraft(t.dataset.path, t.dataset.id, t.value);
   if(t.dataset.act==="pqty"){ (prepQty[t.dataset.path]=prepQty[t.dataset.path]||{})[t.dataset.id]=t.value; }
 });
