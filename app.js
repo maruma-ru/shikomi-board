@@ -14,7 +14,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "4（メモ）";
+const APP_VERSION = "5（店舗・権限）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo"};
 
 /* ---------- state ---------- */
@@ -36,6 +36,13 @@ let loginError = "";
 let renderQueued = false;
 let channel = null;
 let dayToken = 0;
+let stores = [];            // stores this account belongs to: [{id, name, role}]
+let store = null;           // the store being worked on
+let membershipLoaded = false;
+let acctOpen = false;
+const ROLE_LABEL = {staff:"スタッフ", manager:"店長"};
+function isManager(){ return !!(store && store.role==="manager"); }
+function sid(){ return store ? store.id : null; }
 
 /* ---------- utils ---------- */
 function ymd(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")}
@@ -125,13 +132,19 @@ function rowToItem(r){
   return {id:r.id, name:r.name, cat:r.cat, unit:r.unit, weight:r.weight, thWeekday:r.th_weekday, thPre:r.th_pre,
           batch:r.batch, step:r.step, memo:r.memo||"", order:r.sort, sample:r.sample};
 }
+async function loadMemberships(){
+  const {data, error} = await sb.from("members").select("role, store_id, stores(id, name)");
+  if(error) throw error;
+  stores = (data||[]).filter(r=>r.stores).map(r=>({id:r.store_id, name:r.stores.name, role:r.role}))
+    .sort((a,b)=>a.name.localeCompare(b.name, "ja"));
+}
 async function loadItems(){
-  const {data, error} = await sb.from("items").select("*").order("sort", {ascending:true});
+  const {data, error} = await sb.from("items").select("*").eq("store_id", sid()).order("sort", {ascending:true});
   if(error) throw error;
   items = (data||[]).map(rowToItem).sort((a,b)=>nz(a.order,0)-nz(b.order,0));
 }
 async function loadSettings(){
-  const {data, error} = await sb.from("settings").select("data").eq("id","main").maybeSingle();
+  const {data, error} = await sb.from("settings").select("data").eq("store_id", sid()).eq("id","main").maybeSingle();
   if(error) throw error;
   settings = Object.assign({}, DEFAULT_SETTINGS, data && data.data ? data.data : {});
 }
@@ -141,8 +154,8 @@ async function loadDay(){
   const cIds = [prev+"_dinner", d+"_lunch", d+"_dinner"];
   const pIds = [d+"_lunch", d+"_dinner"];
   const [c, p] = await Promise.all([
-    sb.from("counts").select("*").in("id", cIds),
-    sb.from("prep").select("*").in("id", pIds)
+    sb.from("counts").select("*").eq("store_id", sid()).in("id", cIds),
+    sb.from("prep").select("*").eq("store_id", sid()).in("id", pIds)
   ]);
   if(c.error) throw c.error;
   if(p.error) throw p.error;
@@ -160,7 +173,7 @@ function refreshSoon(which){
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(async ()=>{
     const p = refreshSoon.pending; refreshSoon.pending = {};
-    if(!ready()) return;
+    if(!ready() || !store) return;
     await guarded(async ()=>{
       const jobs=[];
       if(p.items) jobs.push(loadItems());
@@ -174,21 +187,37 @@ function refreshSoon(which){
 function refreshAll(){ refreshSoon("items"); refreshSoon("settings"); refreshSoon("day"); }
 
 async function startData(){
-  itemsLoaded = false; render();
+  membershipLoaded = false; itemsLoaded = false; store = null; render();
+  await guarded(loadMemberships);
+  membershipLoaded = true;
+  const saved = lsGet("shikomi:store");
+  const pick = stores.find(s=>s.id===saved) || (stores.length===1 ? stores[0] : null);
+  if(pick) await openStore(pick); else render();
+}
+async function openStore(s){
+  if(channel && sb) sb.removeChannel(channel);
+  channel = null;
+  store = s; lsSet("shikomi:store", s.id);
+  items = []; itemsLoaded = false; settings = Object.assign({}, DEFAULT_SETTINGS);
+  Object.keys(docs).forEach(k=>delete docs[k]);
+  if(!isManager()) view.tab = "today";
+  view.step = null; acctOpen = false;
+  render();
   await guarded(()=>Promise.all([loadItems(), loadSettings(), loadDay()]));
+  if(store!==s) return;                 // switched again while loading
   itemsLoaded = true;
   queueRender(true);
-  if(channel) sb.removeChannel(channel);
-  channel = sb.channel("shikomi-board")
-    .on("postgres_changes", {event:"*", schema:"public", table:"items"},    ()=>refreshSoon("items"))
-    .on("postgres_changes", {event:"*", schema:"public", table:"settings"}, ()=>refreshSoon("settings"))
-    .on("postgres_changes", {event:"*", schema:"public", table:"counts"},   ()=>refreshSoon("day"))
-    .on("postgres_changes", {event:"*", schema:"public", table:"prep"},     ()=>refreshSoon("day"))
+  const f = {filter:"store_id=eq."+s.id};
+  channel = sb.channel("shikomi-"+s.id)
+    .on("postgres_changes", Object.assign({event:"*", schema:"public", table:"items"}, f),    ()=>refreshSoon("items"))
+    .on("postgres_changes", Object.assign({event:"*", schema:"public", table:"settings"}, f), ()=>refreshSoon("settings"))
+    .on("postgres_changes", Object.assign({event:"*", schema:"public", table:"counts"}, f),   ()=>refreshSoon("day"))
+    .on("postgres_changes", Object.assign({event:"*", schema:"public", table:"prep"}, f),     ()=>refreshSoon("day"))
     .subscribe();
 }
 function stopData(){
   if(channel && sb) sb.removeChannel(channel);
-  channel = null; items = []; itemsLoaded = false;
+  channel = null; items = []; itemsLoaded = false; stores = []; store = null; membershipLoaded = false; acctOpen = false;
   Object.keys(docs).forEach(k=>delete docs[k]);
 }
 
@@ -206,7 +235,7 @@ async function boot(){
 }
 
 function changeDay(){
-  if(!ready()) return;
+  if(!ready() || !store) return;
   render();
   guarded(loadDay).then(()=>queueRender(true));
 }
@@ -214,10 +243,10 @@ function changeDay(){
 function saveSettings(patch){
   settings = Object.assign({}, settings, patch);
   queueRender(true);
-  if(!ready()) return;
+  if(!ready() || !isManager()) return;
   const body = {preWeekdays:settings.preWeekdays, holidayEve:settings.holidayEve!==false, overrides:settings.overrides,
                 hiScore:settings.hiScore, midScore:settings.midScore, emptyRatio:settings.emptyRatio};
-  write("settings", ()=>sb.from("settings").upsert({id:"main", data:body, updated_at:new Date().toISOString()})).catch(()=>{});
+  write("settings", ()=>sb.from("settings").upsert({store_id:sid(), id:"main", data:body, updated_at:new Date().toISOString()}, {onConflict:"store_id,id"})).catch(()=>{});
 }
 
 /* ---------- step helpers ---------- */
@@ -263,17 +292,47 @@ function render(){
   const main = document.getElementById("main");
   const tabs = document.getElementById("tabs");
   if(!authChecked){ return; }
-  if(!configured() || !window.supabase){ tabs.hidden=true; main.innerHTML = renderSetup(); return; }
-  if(!session){ tabs.hidden=true; main.innerHTML = renderLogin(); return; }
-  tabs.hidden=false;
+  renderAccount();
+  tabs.hidden = true;
+  if(!configured() || !window.supabase){ main.innerHTML = renderSetup(); return; }
+  if(!session){ main.innerHTML = renderLogin(); return; }
+  const warn = connWarn ? `<div class="banner warn"><b>データを読み込めませんでした</b><span>Wi-Fiを確認してください。</span><button class="btn" data-act="reload">もう一度読み込む</button></div>` : "";
+  if(!membershipLoaded){ main.innerHTML = warn + `<div class="empty-state"><b>読み込み中…</b>店舗の情報を確認しています。</div>`; return; }
+  if(!stores.length){ main.innerHTML = warn + renderNoStore(); return; }
+  if(!store){ main.innerHTML = warn + renderStorePicker(); return; }
+  if(!isManager()) view.tab = "today";
+  tabs.hidden = !isManager();          // staff see only today's prep
   document.querySelectorAll(".tabs button").forEach(b=>b.setAttribute("aria-selected", String(b.dataset.tab===view.tab)));
-  let h = "";
-  if(connWarn) h += `<div class="banner warn"><b>データを読み込めませんでした</b><span>Wi-Fiを確認してください。</span><button class="btn" data-act="reload">もう一度読み込む</button></div>`;
+  let h = warn;
   if(!itemsLoaded){ main.innerHTML = h + `<div class="empty-state"><b>読み込み中…</b>仕込み食材と在庫を読み込んでいます。</div>`; return; }
   if(view.tab==="today") h += renderToday();
   else if(view.tab==="items") h += renderItems();
   else h += renderRules();
   main.innerHTML = h;
+}
+
+function renderAccount(){
+  const btn = document.getElementById("acct"), menu = document.getElementById("acctmenu");
+  if(!session){ btn.hidden = true; menu.hidden = true; return; }
+  btn.hidden = false;
+  btn.innerHTML = store ? `<b>${esc(store.name)}</b><span class="role role-${store.role}">${ROLE_LABEL[store.role]||""}</span>` : `<b>アカウント</b>`;
+  btn.setAttribute("aria-expanded", String(acctOpen));
+  menu.hidden = !acctOpen;
+  if(!acctOpen) return;
+  menu.innerHTML = `<div class="am-who">${esc(session.user ? session.user.email : "")}</div>
+    ${stores.length>1 ? `<div class="am-sec">店舗を切り替える</div>${stores.map(s=>`<button class="am-item ${store&&s.id===store.id?"cur":""}" data-act="pickStore" data-id="${esc(s.id)}">${esc(s.name)}<span class="role role-${s.role}">${ROLE_LABEL[s.role]||""}</span></button>`).join("")}` : ""}
+    <button class="am-item am-logout ${pendingLogout?"arm":""}" data-act="logout">${pendingLogout?"本当にログアウトする":"ログアウト"}</button>
+    <div class="am-ver">バージョン ${esc(APP_VERSION)}</div>`;
+}
+function renderNoStore(){
+  return `<div class="gate"><h2>店舗が登録されていません</h2>
+    <p class="help">このアカウント（${esc(session.user ? session.user.email : "")}）は、まだどの店舗にも登録されていません。管理者に、店舗への登録を依頼してください。</p>
+    <div><button class="btn" data-act="logout">${pendingLogout?"本当にログアウトする":"ログアウト"}</button></div></div>`;
+}
+function renderStorePicker(){
+  return `<div class="gate"><h2>店舗を選んでください</h2>
+    <p class="help">このアカウントは複数の店舗に登録されています。あとから右上のメニューで切り替えられます。</p>
+    <div class="picker">${stores.map(s=>`<button class="btn picker-item" data-act="pickStore" data-id="${esc(s.id)}"><b>${esc(s.name)}</b><span class="role role-${s.role}">${ROLE_LABEL[s.role]||""}</span></button>`).join("")}</div></div>`;
 }
 
 function renderSetup(){
@@ -289,8 +348,8 @@ function renderSetup(){
 function renderLogin(){
   const saved = lsGet("shikomi:lastEmail") || "";
   return `<div class="gate">
-    <h2>店舗アカウントでログイン</h2>
-    <p class="help">一度ログインすると、このiPadではログインしたままになります。</p>
+    <h2>ログイン</h2>
+    <p class="help">店舗の iPad は店舗用のアカウント、店長は自分のアカウントでログインします。一度ログインすると、その端末ではログインしたままになります。</p>
     <form id="login" autocomplete="on">
       <label for="login-email">メールアドレス<input id="login-email" name="email" type="email" autocomplete="username" required value="${esc(saved)}"></label>
       <label for="login-pass">パスワード<input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
@@ -309,7 +368,9 @@ function renderToday(){
     <span class="date num">${esc(md(view.date))}${holidayName(view.date)?`<span class="holname">${esc(holidayName(view.date))}</span>`:""}</span>
     <button class="btn" data-act="day" data-n="1" aria-label="次の日">翌日 ›</button>
     ${view.date!==today?`<button class="btn" data-act="today">今日に戻る</button>`:""}
-    <button class="daytype ${dt.type==="pre"?"pre":""}" data-act="toggleDay" title="タップで平日／休日前を切り替え">${dt.type==="pre"?"休日前":"平日"}の閾値<small>${esc(dt.why)}</small></button>
+    ${isManager()
+      ? `<button class="daytype ${dt.type==="pre"?"pre":""}" data-act="toggleDay" title="タップで平日／休日前を切り替え">${dt.type==="pre"?"休日前":"平日"}の閾値<small>${esc(dt.why)}</small></button>`
+      : `<span class="daytype ro ${dt.type==="pre"?"pre":""}">${dt.type==="pre"?"休日前":"平日"}の閾値<small>${esc(dt.why)}</small></span>`}
   </div>`;
   const autoKey = view.date===today ? autoStep() : null;
   h += `<div class="rail" role="tablist" aria-label="今日のタイミング">`;
@@ -324,7 +385,7 @@ function renderToday(){
   });
   h += `</div>`;
   if(!items.length){
-    return h + `<div class="empty-state"><b>仕込み食材がまだ登録されていません</b>「仕込み食材マスタ」で食材ごとに平日・休日前の閾値と重みを登録すると、ここに必要な仕込み量と優先度が出ます。<button class="btn primary" data-act="tab" data-tab="items">食材を登録する</button></div>`;
+    return h + `<div class="empty-state"><b>仕込み食材がまだ登録されていません</b>「仕込み食材マスタ」で食材ごとに平日・休日前の閾値と重みを登録すると、ここに必要な仕込み量と優先度が出ます。${isManager()?`<button class="btn primary" data-act="tab" data-tab="items">食材を登録する</button>`:`店長に登録を依頼してください。`}</div>`;
   }
   const step = stepInfo(view.step);
   return h + (step.kind==="prep" ? renderPrep(step, dt.type) : renderCount(step, dt.type));
@@ -396,7 +457,7 @@ function prepRow(r, done, qtyDraft, pPath){
 function renderCount(step, type){
   const path = countPath(view.date, step.meal);
   const saved = docs[path];
-  const draft = drafts[path];
+  const draft = drafts[draftKey(path)];
   const vals = it => draft && it.id in draft ? draft[it.id] : (saved && saved.values && saved.values[it.id]!=null ? fmt(num(saved.values[it.id])) : "");
   const groups = {};
   items.forEach(it=>{ const c=it.cat||"その他"; (groups[c]=groups[c]||[]).push(it); });
@@ -430,20 +491,31 @@ function renderItems(){
   <p class="help">閾値＝その営業の前に用意しておきたい量。平日と休日前で別々に設定します。重みは 1〜5（5 が欠けると一番困る食材）。「1回の仕込み量」を入れた食材は、閾値を下回ったら何回分仕込むか（1回分・2回分…）で表示します（例：1回で 2kg 作るなら 2）。空欄の食材は、足りない量をそのまま表示します。</p>`;
   if(!items.length) h += `<div class="empty-state"><b>まだ食材がありません</b>下の「食材を追加」から登録してください。</div>`;
   else {
-    h += `<div class="tablewrap"><table class="ed"><thead><tr>
-      <th>並び</th><th style="min-width:160px">食材名</th><th>分類</th><th>単位</th><th>重み</th><th>平日 閾値</th><th>休日前 閾値</th><th>1回の仕込み量</th><th>入力の刻み</th><th style="min-width:220px">メモ（仕込み画面に表示）</th><th></th></tr></thead><tbody>`;
+    h += `<div class="mcards">`;
     items.forEach((it,i)=>{
-      const f=(k,cls,extra)=>`<input id="ed-${esc(it.id)}-${k}" class="${cls||""}" data-act="edit" data-id="${esc(it.id)}" data-k="${k}" value="${esc(it[k]==null?"":it[k])}" ${extra||""} aria-label="${k}">`;
-      h += `<tr>
-        <td><div class="ord"><button data-act="move" data-i="${i}" data-n="-1" aria-label="上へ" ${i===0?"disabled":""}>↑</button><button data-act="move" data-i="${i}" data-n="1" aria-label="下へ" ${i===items.length-1?"disabled":""}>↓</button></div></td>
-        <td>${f("name")}</td><td>${f("cat")}</td><td style="width:84px">${f("unit")}</td>
-        <td style="width:80px"><select id="ed-${esc(it.id)}-weight" data-act="edit" data-id="${esc(it.id)}" data-k="weight" aria-label="重み">${[1,2,3,4,5].map(w=>`<option value="${w}" ${nz(it.weight,3)===w?"selected":""}>${w}</option>`).join("")}</select></td>
-        <td style="width:96px">${f("thWeekday","n num",'inputmode="decimal"')}</td><td style="width:96px">${f("thPre","n num",'inputmode="decimal"')}</td>
-        <td style="width:96px">${f("batch","n num",'inputmode="decimal" placeholder="決めない"')}</td><td style="width:90px">${f("step","n num",'inputmode="decimal" placeholder="1"')}</td>
-        <td><textarea id="ed-${esc(it.id)}-memo" data-act="edit" data-id="${esc(it.id)}" data-k="memo" rows="2" placeholder="例：前日に解凍する" aria-label="${esc(it.name)}のメモ">${esc(it.memo||"")}</textarea></td>
-        <td><button class="del ${pendingDelete===it.id?"arm":""}" data-act="del" data-id="${esc(it.id)}" aria-label="削除">${pendingDelete===it.id?"削除する":"✕"}</button></td></tr>`;
+      const id = esc(it.id);
+      const f=(k,label,cls,extra)=>`<label class="mf mf-${k}" for="ed-${id}-${k}"><span>${label}</span><input id="ed-${id}-${k}" class="${cls||""}" data-act="edit" data-id="${id}" data-k="${k}" value="${esc(it[k]==null?"":it[k])}" ${extra||""}></label>`;
+      const u = it.unit ? `（${esc(it.unit)}）` : "";
+      h += `<div class="mcard">
+        <div class="mc-head">
+          <div class="ord"><button data-act="move" data-i="${i}" data-n="-1" aria-label="${esc(it.name)}を上へ" ${i===0?"disabled":""}>↑</button><button data-act="move" data-i="${i}" data-n="1" aria-label="${esc(it.name)}を下へ" ${i===items.length-1?"disabled":""}>↓</button></div>
+          ${f("name","食材名")}
+          ${f("cat","分類","",'placeholder="例：スープ"')}
+          ${f("unit","単位","",'placeholder="例：L"')}
+          ${it.sample?`<span class="tag">例</span>`:""}
+          <button class="del ${pendingDelete===it.id?"arm":""}" data-act="del" data-id="${id}" aria-label="${esc(it.name)}を削除">${pendingDelete===it.id?"削除する":"✕"}</button>
+        </div>
+        <div class="mc-nums">
+          <label class="mf mf-weight" for="ed-${id}-weight"><span>重み</span><select id="ed-${id}-weight" data-act="edit" data-id="${id}" data-k="weight">${[1,2,3,4,5].map(w=>`<option value="${w}" ${nz(it.weight,3)===w?"selected":""}>${w}</option>`).join("")}</select></label>
+          ${f("thWeekday","平日の閾値"+u,"num",'inputmode="decimal"')}
+          ${f("thPre","休日前の閾値"+u,"num",'inputmode="decimal"')}
+          ${f("batch","1回の仕込み量"+u,"num",'inputmode="decimal" placeholder="決めない"')}
+          ${f("step","在庫入力の刻み","num",'inputmode="decimal" placeholder="1"')}
+        </div>
+        <label class="mf mf-memo" for="ed-${id}-memo"><span>メモ（仕込み画面に表示）</span><textarea id="ed-${id}-memo" data-act="edit" data-id="${id}" data-k="memo" rows="2" placeholder="例：前日に解凍する">${esc(it.memo||"")}</textarea></label>
+      </div>`;
     });
-    h += `</tbody></table></div>`;
+    h += `</div>`;
   }
   h += `<div class="daybar"><button class="btn primary" data-act="addItem">＋ 食材を追加</button>
     ${items.some(i=>i.sample)?`<button class="btn" data-act="delSamples">「例」の食材をまとめて削除</button>`:""}</div>`;
@@ -477,10 +549,6 @@ function renderRules(){
       <label>中：スコアがこれ以上 <input class="num" id="r-mid" inputmode="decimal" data-act="rule" data-k="midScore" value="${fmt(settings.midScore)}"></label>
     </div>
     <p class="help">例：重み5で在庫が閾値の60% → 不足率0.4 × 5 = 2.0 →「中」。重み1でも在庫が閾値の25%以下なら「高」。</p>
-  </div>
-  <div class="card"><h3>このiPadのログイン</h3>
-    <p class="help">ログイン中：${esc(session && session.user ? session.user.email : "")}<br>アプリのバージョン：${esc(APP_VERSION)}</p>
-    <div><button class="btn ${pendingLogout?"danger":""}" data-act="logout">${pendingLogout?"本当にログアウトする":"ログアウト"}</button></div>
   </div>`;
   return h;
 }
@@ -501,10 +569,13 @@ document.addEventListener("submit", async e=>{
 });
 
 document.addEventListener("click", e=>{
+  if(e.target.closest("#acct")){ acctOpen=!acctOpen; pendingLogout=false; renderAccount(); return; }
+  if(acctOpen && !e.target.closest("#acctmenu")){ acctOpen=false; pendingLogout=false; renderAccount(); }
   const b = e.target.closest("[data-act],[data-tab]");
   if(!b || b.closest("#login")) return;
   const act = b.dataset.act;
-  if(b.closest(".tabs") || act==="tab"){ view.tab=b.dataset.tab; pendingDelete=null; pendingLogout=false; render(); window.scrollTo(0,0); return; }
+  if(b.closest(".tabs") || act==="tab"){ view.tab = isManager() ? b.dataset.tab : "today"; pendingDelete=null; pendingLogout=false; render(); window.scrollTo(0,0); return; }
+  if(act==="pickStore"){ const s=stores.find(x=>x.id===b.dataset.id); if(s && (!store || s.id!==store.id)) openStore(s); else { acctOpen=false; render(); } return; }
   if(act==="reload"){ refreshAll(); return; }
   if(act==="day"){ view.date=addDays(view.date, +b.dataset.n); view.step=null; changeDay(); return; }
   if(act==="today"){ view.date=ymd(new Date()); view.step=null; changeDay(); return; }
@@ -519,9 +590,11 @@ document.addEventListener("click", e=>{
   if(act==="clearOv"){ const ovs=Object.assign({},settings.overrides); delete ovs[b.dataset.date]; saveSettings({overrides:ovs}); return; }
   if(act==="wk"){ const i=+b.dataset.i; let p=(settings.preWeekdays||[]).slice(); p = p.includes(i)?p.filter(x=>x!==i):p.concat(i).sort(); saveSettings({preWeekdays:p}); return; }
   if(act==="logout"){
-    if(!pendingLogout){ pendingLogout=true; render(); return; }
-    pendingLogout=false; sb.auth.signOut(); return;
+    if(!pendingLogout){ pendingLogout=true; if(acctOpen) renderAccount(); else render(); return; }
+    pendingLogout=false; acctOpen=false; try{localStorage.removeItem("shikomi:store")}catch(x){} sb.auth.signOut(); return;
   }
+  // everything below changes the master or settings: managers only
+  if(["toggleDay","holEve","clearOv","wk","addItem","move","del","delSamples"].includes(act) && !isManager()) return;
   if(act==="done") return togglePrep(b.dataset.path, b.dataset.id);
   if(act==="pinc"){
     const inp = document.getElementById("pq-"+b.dataset.id);
@@ -544,13 +617,13 @@ document.addEventListener("click", e=>{
     if(pendingDelete!==b.dataset.id){ pendingDelete=b.dataset.id; render(); return; }
     pendingDelete=null; const id=b.dataset.id;
     items = items.filter(x=>x.id!==id); render();
-    write("items/"+id, ()=>sb.from("items").delete().eq("id", id)).then(()=>toast("削除しました")).catch(()=>{});
+    write("items/"+id, ()=>sb.from("items").delete().eq("store_id", sid()).eq("id", id)).then(()=>toast("削除しました")).catch(()=>{});
     return;
   }
   if(act==="delSamples"){
     if(!b.classList.contains("danger")){ b.classList.add("danger"); b.textContent="本当に「例」をすべて削除する"; return; }
     items = items.filter(x=>!x.sample); render();
-    write("items/samples", ()=>sb.from("items").delete().eq("sample", true)).then(()=>toast("例の食材を削除しました")).catch(()=>{});
+    write("items/samples", ()=>sb.from("items").delete().eq("store_id", sid()).eq("sample", true)).then(()=>toast("例の食材を削除しました")).catch(()=>{});
     return;
   }
 });
@@ -562,6 +635,7 @@ document.addEventListener("input", e=>{
 });
 document.addEventListener("change", e=>{
   const t = e.target;
+  if((t.dataset.act==="edit" || t.dataset.act==="rule") && !isManager()) return;
   if(t.dataset.act==="edit") return editItem(t.dataset.id, t.dataset.k, t.value);
   if(t.dataset.act==="rule"){ const v=num(t.value); if(v!=null&&v>=0) saveSettings({[t.dataset.k]:v}); return; }
   if(t.dataset.act==="pqty"){
@@ -570,25 +644,29 @@ document.addEventListener("change", e=>{
   }
 });
 
+// unsaved count input, kept per store so two stores on one device never mix
+function draftKey(path){ return sid()+"|"+path; }
 function setDraft(path, id, v){
-  (drafts[path]=drafts[path]||{})[id]=v;
-  lsSet("draft:"+path, drafts[path]);
+  const k = draftKey(path);
+  (drafts[k]=drafts[k]||{})[id]=v;
+  lsSet("draft:"+k, drafts[k]);
   const m = document.getElementById("savemsg");
   if(m){ const left = items.filter(it=>{const x=document.getElementById("cv-"+it.id);return x&&x.value==="";}).length; m.innerHTML = "<b>未保存の入力があります</b> ・ 未入力 "+left+"件"; }
   const row = document.getElementById("cv-"+id); if(row) row.closest(".crow").classList.toggle("empty", v==="");
 }
 function saveCount(path, meal){
-  if(!ready()) return;
-  const saved = docs[path], draft = drafts[path]||{};
+  if(!ready() || !store) return;
+  const saved = docs[path], draft = drafts[draftKey(path)]||{};
   const values = {};
   items.forEach(it=>{
     const raw = it.id in draft ? draft[it.id] : (saved&&saved.values ? saved.values[it.id] : null);
     const v = num(raw); if(v!=null) values[it.id]=Math.max(0,v);
   });
   const id = idOf(path), date = id.split("_")[0], savedAt = new Date().toISOString();
-  write(path, ()=>sb.from("counts").upsert({id, day:date, meal, vals:values, saved_at:savedAt})).then(()=>{
+  const dk = draftKey(path);
+  write(path, ()=>sb.from("counts").upsert({store_id:sid(), id, day:date, meal, vals:values, saved_at:savedAt}, {onConflict:"store_id,id"})).then(()=>{
     docs[path] = {date, meal, values, savedAt};
-    delete drafts[path]; try{localStorage.removeItem("draft:"+path)}catch(e){}
+    delete drafts[dk]; try{localStorage.removeItem("draft:"+dk)}catch(e){}
     toast("在庫を保存しました");
     const idx = STEPS.findIndex(s=>s.key===view.step);
     if(idx>=0 && idx<3){ view.step = STEPS[idx+1].key; }
@@ -598,9 +676,9 @@ function saveCount(path, meal){
 function writePrep(path, done){
   docs[path] = Object.assign({}, docs[path]||{}, {done});
   queueRender(true);
-  if(!ready()) return;
+  if(!ready() || !store) return;
   const parts = idOf(path).split("_");
-  write(path, ()=>sb.from("prep").upsert({id:idOf(path), day:parts[0], meal:parts[1], done, updated_at:new Date().toISOString()})).catch(()=>{});
+  write(path, ()=>sb.from("prep").upsert({store_id:sid(), id:idOf(path), day:parts[0], meal:parts[1], done, updated_at:new Date().toISOString()}, {onConflict:"store_id,id"})).catch(()=>{});
 }
 function togglePrep(path, id){
   const cur = Object.assign({}, ((docs[path]||{}).done)||{});
@@ -616,13 +694,13 @@ function prepRecord(id, raw){
   return {qty:raw, batches:null, amount:v};
 }
 function addItem(){
-  if(!ready()) return;
+  if(!ready() || !isManager()) return;
   const order = items.reduce((m,i)=>Math.max(m,nz(i.order,0)),0)+1;
-  write("items/new", ()=>sb.from("items").insert({name:"新しい食材", cat:"", unit:"個", weight:3, th_weekday:10, th_pre:15, batch:null, step:1, memo:"", sort:order}))
+  write("items/new", ()=>sb.from("items").insert({store_id:sid(), name:"新しい食材", cat:"", unit:"個", weight:3, th_weekday:10, th_pre:15, batch:null, step:1, memo:"", sort:order}))
     .then(()=>{ toast("追加しました。名前と閾値を入力してください"); refreshSoon("items"); }).catch(()=>{});
 }
 function editItem(id, k, raw){
-  if(!ready() || !ITEM_COLS[k]) return;
+  if(!ready() || !isManager() || !ITEM_COLS[k]) return;
   let v = raw;
   if(["weight","thWeekday","thPre","batch","step"].includes(k)){ v = num(raw); if(v!=null&&v<0) v=0; }
   if(k==="weight") v = Math.min(5, Math.max(1, Math.round(v||3)));
@@ -631,7 +709,7 @@ function editItem(id, k, raw){
   write("items/"+id, ()=>sb.from("items").update({[ITEM_COLS[k]]:v, sample:false, updated_at:new Date().toISOString()}).eq("id", id)).catch(()=>{});
 }
 function moveItem(i, n){
-  const a=items[i], b=items[i+n]; if(!a||!b||!ready()) return;
+  const a=items[i], b=items[i+n]; if(!a||!b||!ready()||!isManager()) return;
   const oa=nz(a.order,i), ob=nz(b.order,i+n), na = oa===ob? ob+n : ob, nb = oa;
   a.order=na; b.order=nb; items.sort((x,y)=>nz(x.order,0)-nz(y.order,0)); render();
   write("items/"+a.id, ()=>sb.from("items").update({sort:na}).eq("id", a.id)).catch(()=>{});
