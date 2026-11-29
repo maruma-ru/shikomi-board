@@ -14,6 +14,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
+const APP_VERSION = "3（回数表示）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step"};
 
 /* ---------- state ---------- */
@@ -477,7 +478,7 @@ function renderRules(){
     <p class="help">例：重み5で在庫が閾値の60% → 不足率0.4 × 5 = 2.0 →「中」。重み1でも在庫が閾値の25%以下なら「高」。</p>
   </div>
   <div class="card"><h3>このiPadのログイン</h3>
-    <p class="help">ログイン中：${esc(session && session.user ? session.user.email : "")}</p>
+    <p class="help">ログイン中：${esc(session && session.user ? session.user.email : "")}<br>アプリのバージョン：${esc(APP_VERSION)}</p>
     <div><button class="btn ${pendingLogout?"danger":""}" data-act="logout">${pendingLogout?"本当にログアウトする":"ログアウト"}</button></div>
   </div>`;
   return h;
@@ -665,7 +666,18 @@ try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&
 
 /* offline shell */
 if("serviceWorker" in navigator && location.protocol==="https:"){
-  window.addEventListener("load", ()=>{ navigator.serviceWorker.register("sw.js").catch(()=>{}); });
+  window.addEventListener("load", ()=>{
+    navigator.serviceWorker.register("sw.js", {updateViaCache:"none"}).then(reg=>{
+      // look for a new version whenever the app comes back to the front
+      document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState==="visible") reg.update().catch(()=>{}); });
+    }).catch(()=>{});
+  });
+  // a new version took over: reload once so the screen uses the new files
+  let hadController = !!navigator.serviceWorker.controller, reloaded = false;
+  navigator.serviceWorker.addEventListener("controllerchange", ()=>{
+    if(hadController && !reloaded && !editingInMain()){ reloaded = true; location.reload(); }
+    hadController = true;
+  });
 }
 
 boot();
