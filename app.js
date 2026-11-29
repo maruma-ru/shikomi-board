@@ -14,7 +14,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "7（仕込み記録）";
+const APP_VERSION = "8（単位で入力）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo"};
 
 /* ---------- state ---------- */
@@ -463,18 +463,17 @@ function prepRow(r, done, qtyDraft, pPath){
   const it=r.it, j=r.j, lv=LV[j.level], d=done[it.id], st=entryStatus(d);
   const unit = esc(it.unit||"");
   const pct = j.stock==null||!j.th ? 0 : Math.min(100, Math.round(j.stock/j.th*100));
-  const batch = nz(it.batch,0), byBatch = batch>0;
-  // batches: how many fixed-size rounds bring the stock back to the threshold
-  const nBatch = byBatch ? (j.need!=null ? Math.round(j.need/batch) : Math.ceil(nz(j.th,0)/batch - 1e-9)) : null;
-  const suggested = byBatch ? (nBatch>0 ? String(nBatch) : "") : (j.need!=null && j.need>0 ? fmt(j.need) : "");
-  const defQty = st==="done" ? d.qty : (it.id in qtyDraft ? qtyDraft[it.id] : suggested);
-  const needHtml = byBatch
-    ? `<span class="need num"><span class="lbl">${j.need==null?"目安":"仕込む回数"}</span>${nBatch}<small>回分</small><span class="sub">1回 ${fmt(batch)}${unit}${nBatch>0?` ・ 計 ${fmt(nBatch*batch)}${unit}`:""}</span></span>`
-    : `<span class="need num"><span class="lbl">${j.need==null?"目安":"必要量"}</span>${j.need==null?fmt(j.th):fmt(j.need)}<small>${unit}</small><span class="sub">回数を決めていない食材</span></span>`;
-  const input = `<input class="qty num" id="pq-${esc(it.id)}" inputmode="decimal" aria-label="${esc(it.name)}の${byBatch?"仕込み回数":"仕込み量"}" data-act="pqty" data-id="${esc(it.id)}" data-path="${esc(pPath)}" value="${esc(defQty)}" placeholder="${byBatch?"回":"量"}">`;
-  const ctrl = byBatch
-    ? `<span class="pstep"><button data-act="pinc" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-n="-1" aria-label="回数を減らす">−</button>${input}<button data-act="pinc" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-n="1" aria-label="回数を増やす">＋</button><span class="u">回</span></span>`
-    : `<span class="pstep">${input}<span class="u">${unit}</span></span>`;
+  const batch = nz(it.batch,0), byBatch = batch>0, step = nz(it.step,0) || 1;
+  // amount to prep, in the item's own unit; for fixed-batch items it is a whole number of batches
+  const amount = j.need!=null ? j.need : (byBatch ? Math.ceil(nz(j.th,0)/batch - 1e-9)*batch : nz(j.th,0));
+  const nBatch = byBatch ? Math.round(amount/batch) : null;
+  const suggested = amount>0 ? fmt(amount) : "";
+  const savedAmt = st==="done" ? (d.amount!=null ? fmt(num(d.amount)) : (d.qty||"")) : null;
+  const defQty = st==="done" ? savedAmt : (it.id in qtyDraft ? qtyDraft[it.id] : suggested);
+  const needHtml = `<span class="need num"><span class="lbl">${j.need==null?"目安":"仕込む量"}</span>${fmt(amount)}<small>${unit}</small>`
+    + `<span class="sub">${byBatch ? (nBatch>0 ? `${nBatch}回分（1回 ${fmt(batch)}${unit}）` : `1回 ${fmt(batch)}${unit}`) : "足りない量"}</span></span>`;
+  const input = `<input class="qty num" id="pq-${esc(it.id)}" inputmode="decimal" aria-label="${esc(it.name)}の仕込んだ量（${unit}）" data-act="pqty" data-id="${esc(it.id)}" data-path="${esc(pPath)}" value="${esc(defQty)}" placeholder="量">`;
+  const ctrl = `<span class="pstep"><button data-act="pinc" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-n="-1" aria-label="${fmt(step)}${unit}減らす">−</button>${input}<button data-act="pinc" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-n="1" aria-label="${fmt(step)}${unit}増やす">＋</button><span class="u">${unit}</span></span>`;
   const reasons = st==="skipped"
     ? `<div class="reasons"><span class="rlbl">できなかった理由</span>${SKIP_REASONS.map(x=>`<button class="rchip" data-act="reason" data-id="${esc(it.id)}" data-path="${esc(pPath)}" data-r="${esc(x)}" aria-pressed="${d.reason===x}">${esc(x)}</button>`).join("")}</div>`
     : "";
@@ -540,8 +539,8 @@ function renderItems(){
   <details class="help-d"><summary>各項目の意味</summary><dl class="help-dl">
     <dt>平日 閾値 / 休日前 閾値</dt><dd>その営業の前に用意しておきたい量（単位の数）。</dd>
     <dt>重み</dt><dd>1〜5。5 が欠けると一番困る食材。優先度の計算に使います。</dd>
-    <dt>1回の量</dt><dd>1回の仕込みで作る量。入れると「何回分仕込むか」で表示します（例：1回で 2kg 作るなら 2）。空欄なら足りない量をそのまま表示します。</dd>
-    <dt>刻み</dt><dd>在庫入力の ＋／− ボタン 1回で増減する量。</dd>
+    <dt>1回の量</dt><dd>1回の仕込みで作る量。入れると、仕込む量をその倍数に切り上げ、「2回分」のように添えて表示します（例：1回で 2kg 作るなら 2）。空欄なら足りない量をそのまま表示します。</dd>
+    <dt>刻み</dt><dd>在庫入力と仕込んだ量の ＋／− ボタン 1回で増減する量。</dd>
   </dl></details>`;
   if(!items.length) h += `<div class="empty-state"><b>まだ食材がありません</b>下の「食材を追加」から登録してください。</div>`;
   else {
@@ -623,7 +622,7 @@ function renderLog(){
       <div class="lg-when"><b class="num">${esc(md(r.day))}</b><span>${st?st.time+" "+esc(st.label):esc(r.meal)}</span></div>
       <div class="lg-body">
         ${sk.length?`<div class="lg-skip">${sk.map(([id,e])=>`<span class="skipitem"><b>${esc(nameOf(id,e))}</b><em>${esc(e.reason||"理由なし")}</em></span>`).join("")}</div>`:`<div class="lg-ok">すべて仕込みました</div>`}
-        ${dn.length?`<div class="lg-done">仕込んだ：${dn.map(([id,e])=>esc(nameOf(id,e))+(e.batches!=null&&e.batches!==""?` ${esc(fmt(num(e.batches)))}回`:(e.amount!=null?` ${esc(fmt(num(e.amount)))}${esc(e.unit||"")}`:""))).join("、")}</div>`:""}
+        ${dn.length?`<div class="lg-done">仕込んだ：${dn.map(([id,e])=>esc(nameOf(id,e))+(e.amount!=null&&e.amount!==""?` ${esc(fmt(num(e.amount)))}${esc(e.unit||(items.find(x=>x.id===id)||{}).unit||"")}`:"")).join("、")}</div>`:""}
       </div>
     </div>`;
   }).join("") + `</div>`;
@@ -714,7 +713,9 @@ document.addEventListener("click", e=>{
   if(act==="reason") return setReason(b.dataset.path, b.dataset.id, b.dataset.r);
   if(act==="pinc"){
     const inp = document.getElementById("pq-"+b.dataset.id);
-    inp.value = String(Math.max(0, Math.round(num(inp.value)||0) + (+b.dataset.n)));
+    const it = items.find(x=>x.id===b.dataset.id);
+    const step = nz(it&&it.step,0) || 1;                       // ± moves by the item's 刻み, in its unit
+    inp.value = fmt(Math.max(0, (num(inp.value)||0) + step*(+b.dataset.n)));
     inp.dispatchEvent(new Event("input", {bubbles:true}));
     inp.dispatchEvent(new Event("change", {bubbles:true}));
     return;
@@ -821,8 +822,9 @@ function itemName(id){ const it = items.find(x=>x.id===id); return it ? it.name 
 function prepRecord(id, raw){
   const it = items.find(x=>x.id===id) || {};
   const batch = nz(it.batch,0), v = num(raw);
-  if(batch>0) return {qty:raw, batches:v, amount:v==null?null:v*batch, name:it.name||"", unit:it.unit||"", batch};
-  return {qty:raw, batches:null, amount:v, name:it.name||"", unit:it.unit||""};
+  // the input is now an amount in the item's unit; batches is derived for reference
+  return {qty:raw, amount:v, batches: batch>0 && v!=null ? Math.round(v/batch*100)/100 : null,
+          name:it.name||"", unit:it.unit||"", batch: batch>0 ? batch : null};
 }
 function addItem(){
   if(!ready() || !isManager()) return;

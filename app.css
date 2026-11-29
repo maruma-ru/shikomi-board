@@ -303,3 +303,4 @@ table.ed textarea{width:100%;min-height:44px;border:1px solid var(--line);border
   .logrow{grid-template-columns:1fr}
   .locked ul{columns:1}
 }
+.pstep .u{min-width:2.5em;max-width:5.5em;font-size:.85rem;line-height:1.2;overflow-wrap:anywhere}
