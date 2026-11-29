@@ -12,6 +12,7 @@ create table if not exists public.items (
   th_pre      numeric,                               -- 休日前の閾値
   batch       numeric,                               -- 1回の仕込み量（閾値を下回ったら何回分仕込むかで表示）
   step        numeric,                               -- 在庫入力の ± 1回分
+  memo        text    not null default '',          -- メモ（仕込み画面に表示）
   sort        int     not null default 0,            -- 並び順
   sample      boolean not null default false,        -- 例として入れた食材
   updated_at  timestamptz not null default now()
@@ -41,6 +42,9 @@ create table if not exists public.settings (
   data        jsonb not null default '{}'::jsonb,
   updated_at  timestamptz not null default now()
 );
+
+-- 先にテーブルを作ってある場合にメモ欄を足す
+alter table public.items add column if not exists memo text not null default '';
 
 create index if not exists counts_day_idx on public.counts (day);
 create index if not exists prep_day_idx   on public.prep (day);

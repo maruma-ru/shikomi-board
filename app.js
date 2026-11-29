@@ -14,8 +14,8 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "3（回数表示）";
-const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step"};
+const APP_VERSION = "4（メモ）";
+const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo"};
 
 /* ---------- state ---------- */
 const cfg = window.SHIKOMI_CONFIG || {};
@@ -123,7 +123,7 @@ function onWriteErr(e){
 /* ---------- reads ---------- */
 function rowToItem(r){
   return {id:r.id, name:r.name, cat:r.cat, unit:r.unit, weight:r.weight, thWeekday:r.th_weekday, thPre:r.th_pre,
-          batch:r.batch, step:r.step, order:r.sort, sample:r.sample};
+          batch:r.batch, step:r.step, memo:r.memo||"", order:r.sort, sample:r.sample};
 }
 async function loadItems(){
   const {data, error} = await sb.from("items").select("*").order("sort", {ascending:true});
@@ -249,7 +249,7 @@ function stepStatus(step){
 /* ---------- render ---------- */
 function editingInMain(){
   const a = document.activeElement;
-  return a && a.closest && a.closest("#main") && (a.tagName==="INPUT"||a.tagName==="SELECT");
+  return a && a.closest && a.closest("#main") && (a.tagName==="INPUT"||a.tagName==="SELECT"||a.tagName==="TEXTAREA");
 }
 function queueRender(force){
   if(renderQueued && !force) return;
@@ -324,7 +324,7 @@ function renderToday(){
   });
   h += `</div>`;
   if(!items.length){
-    return h + `<div class="empty-state"><b>仕込み食材がまだ登録されていません</b>「食材と閾値」で食材ごとに平日・休日前の閾値と重みを登録すると、ここに必要な仕込み量と優先度が出ます。<button class="btn primary" data-act="tab" data-tab="items">食材を登録する</button></div>`;
+    return h + `<div class="empty-state"><b>仕込み食材がまだ登録されていません</b>「仕込み食材マスタ」で食材ごとに平日・休日前の閾値と重みを登録すると、ここに必要な仕込み量と優先度が出ます。<button class="btn primary" data-act="tab" data-tab="items">食材を登録する</button></div>`;
   }
   const step = stepInfo(view.step);
   return h + (step.kind==="prep" ? renderPrep(step, dt.type) : renderCount(step, dt.type));
@@ -383,7 +383,7 @@ function prepRow(r, done, qtyDraft, pPath){
     : `<span class="pstep">${input}<span class="u">${unit}</span></span>`;
   return `<div class="row b-${j.level} ${d?"is-done":""}">
     <div class="lvchip lv-${j.level}" title="優先度スコア ${fmt(j.score)}">${lv.t}<small>${lv.s}</small></div>
-    <div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}<span class="cat">${esc(it.cat||"")}${it.cat?" ・ ":""}重み ${nz(it.weight,3)}</span></div>
+    <div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}<span class="cat">${esc(it.cat||"")}${it.cat?" ・ ":""}重み ${nz(it.weight,3)}</span>${it.memo?`<span class="memo">${esc(it.memo)}</span>`:""}</div>
     <div class="gauge"><span class="nums num">在庫 <b>${j.stock==null?"未入力":fmt(j.stock)}</b> / 閾値 ${fmt(j.th)} ${unit}</span><span class="bar"><i style="width:${pct}%"></i></span></div>
     <div class="needc">${needHtml}</div>
     <div class="act">
@@ -410,7 +410,7 @@ function renderCount(step, type){
       const v = vals(it);
       const th = type==="pre"?it.thPre:it.thWeekday;
       return `<div class="crow ${v===""?"empty":""}">
-        <div><div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}</div><div class="ref num">閾値 ${fmt(nz(th,0))} ${esc(it.unit||"")}（${type==="pre"?"休日前":"平日"}）</div></div>
+        <div><div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}</div>${it.memo?`<div class="memo">${esc(it.memo)}</div>`:""}<div class="ref num">閾値 ${fmt(nz(th,0))} ${esc(it.unit||"")}（${type==="pre"?"休日前":"平日"}）</div></div>
         <div class="stepper">
           <button data-act="inc" data-id="${esc(it.id)}" data-path="${esc(path)}" data-n="-1" aria-label="${esc(it.name)}を減らす">−</button>
           <input class="num" id="cv-${esc(it.id)}" inputmode="decimal" data-act="cval" data-id="${esc(it.id)}" data-path="${esc(path)}" value="${esc(v)}" placeholder="—" aria-label="${esc(it.name)}の在庫">
@@ -426,12 +426,12 @@ function renderCount(step, type){
 }
 
 function renderItems(){
-  let h = `<section class="sec-head"><h2>食材と閾値</h2><span class="sub">変更は入力欄から離れた時点で保存されます</span></section>
+  let h = `<section class="sec-head"><h2>仕込み食材マスタ</h2><span class="sub">変更は入力欄から離れた時点で保存されます</span></section>
   <p class="help">閾値＝その営業の前に用意しておきたい量。平日と休日前で別々に設定します。重みは 1〜5（5 が欠けると一番困る食材）。「1回の仕込み量」を入れた食材は、閾値を下回ったら何回分仕込むか（1回分・2回分…）で表示します（例：1回で 2kg 作るなら 2）。空欄の食材は、足りない量をそのまま表示します。</p>`;
   if(!items.length) h += `<div class="empty-state"><b>まだ食材がありません</b>下の「食材を追加」から登録してください。</div>`;
   else {
     h += `<div class="tablewrap"><table class="ed"><thead><tr>
-      <th>並び</th><th style="min-width:160px">食材名</th><th>分類</th><th>単位</th><th>重み</th><th>平日 閾値</th><th>休日前 閾値</th><th>1回の仕込み量</th><th>入力の刻み</th><th></th></tr></thead><tbody>`;
+      <th>並び</th><th style="min-width:160px">食材名</th><th>分類</th><th>単位</th><th>重み</th><th>平日 閾値</th><th>休日前 閾値</th><th>1回の仕込み量</th><th>入力の刻み</th><th style="min-width:220px">メモ（仕込み画面に表示）</th><th></th></tr></thead><tbody>`;
     items.forEach((it,i)=>{
       const f=(k,cls,extra)=>`<input id="ed-${esc(it.id)}-${k}" class="${cls||""}" data-act="edit" data-id="${esc(it.id)}" data-k="${k}" value="${esc(it[k]==null?"":it[k])}" ${extra||""} aria-label="${k}">`;
       h += `<tr>
@@ -440,6 +440,7 @@ function renderItems(){
         <td style="width:80px"><select id="ed-${esc(it.id)}-weight" data-act="edit" data-id="${esc(it.id)}" data-k="weight" aria-label="重み">${[1,2,3,4,5].map(w=>`<option value="${w}" ${nz(it.weight,3)===w?"selected":""}>${w}</option>`).join("")}</select></td>
         <td style="width:96px">${f("thWeekday","n num",'inputmode="decimal"')}</td><td style="width:96px">${f("thPre","n num",'inputmode="decimal"')}</td>
         <td style="width:96px">${f("batch","n num",'inputmode="decimal" placeholder="決めない"')}</td><td style="width:90px">${f("step","n num",'inputmode="decimal" placeholder="1"')}</td>
+        <td><textarea id="ed-${esc(it.id)}-memo" data-act="edit" data-id="${esc(it.id)}" data-k="memo" rows="2" placeholder="例：前日に解凍する" aria-label="${esc(it.name)}のメモ">${esc(it.memo||"")}</textarea></td>
         <td><button class="del ${pendingDelete===it.id?"arm":""}" data-act="del" data-id="${esc(it.id)}" aria-label="削除">${pendingDelete===it.id?"削除する":"✕"}</button></td></tr>`;
     });
     h += `</tbody></table></div>`;
@@ -617,7 +618,7 @@ function prepRecord(id, raw){
 function addItem(){
   if(!ready()) return;
   const order = items.reduce((m,i)=>Math.max(m,nz(i.order,0)),0)+1;
-  write("items/new", ()=>sb.from("items").insert({name:"新しい食材", cat:"", unit:"個", weight:3, th_weekday:10, th_pre:15, batch:null, step:1, sort:order}))
+  write("items/new", ()=>sb.from("items").insert({name:"新しい食材", cat:"", unit:"個", weight:3, th_weekday:10, th_pre:15, batch:null, step:1, memo:"", sort:order}))
     .then(()=>{ toast("追加しました。名前と閾値を入力してください"); refreshSoon("items"); }).catch(()=>{});
 }
 function editItem(id, k, raw){
@@ -625,6 +626,7 @@ function editItem(id, k, raw){
   let v = raw;
   if(["weight","thWeekday","thPre","batch","step"].includes(k)){ v = num(raw); if(v!=null&&v<0) v=0; }
   if(k==="weight") v = Math.min(5, Math.max(1, Math.round(v||3)));
+  if(k==="memo") v = String(raw).trim();
   const it = items.find(x=>x.id===id); if(it){ it[k]=v; it.sample=false; }
   write("items/"+id, ()=>sb.from("items").update({[ITEM_COLS[k]]:v, sample:false, updated_at:new Date().toISOString()}).eq("id", id)).catch(()=>{});
 }

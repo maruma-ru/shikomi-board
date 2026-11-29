@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=BIZ+UDPGothic:wght@400;700&family=Zen+Kaku+Gothic+New:wght@500;700&display=swap">
-<link rel="stylesheet" href="app.css?v=3">
+<link rel="stylesheet" href="app.css?v=4">
 </head>
 <body>
 <header class="top">
@@ -25,7 +25,7 @@
     <span class="clock num" id="clock">--:--</span>
     <nav class="tabs" role="tablist" aria-label="画面切り替え" id="tabs" hidden>
       <button id="tab-today" role="tab" data-tab="today" aria-selected="true">今日の仕込み</button>
-      <button id="tab-items" role="tab" data-tab="items" aria-selected="false">食材と閾値</button>
+      <button id="tab-items" role="tab" data-tab="items" aria-selected="false">仕込み食材マスタ</button>
       <button id="tab-rules" role="tab" data-tab="rules" aria-selected="false">曜日・優先度</button>
     </nav>
     <button class="iconbtn" id="wake" aria-pressed="false" title="iPadの画面が自動で消えないようにします">画面を点けたままにする</button>
@@ -38,8 +38,8 @@
 <div class="offline" id="offline" hidden>オフラインです。入力内容は通信が戻ってから保存してください。</div>
 <div class="toast" id="toast" hidden></div>
 
-<script src="config.js?v=3"></script>
+<script src="config.js?v=4"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/dist/umd/supabase.js"></script>
-<script src="app.js?v=3"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>

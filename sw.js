@@ -1,8 +1,8 @@
 // 仕込みボードの画面ファイルをキャッシュして、通信が不安定でも画面が開けるようにする。
 // データ（Supabase）はキャッシュしない。
 // 更新したら CACHE の番号と、index.html の ?v= の番号を上げる。
-const CACHE = "shikomi-v3";
-const SHELL = ["./", "index.html", "app.css?v=3", "app.js?v=3", "config.js?v=3", "manifest.webmanifest",
+const CACHE = "shikomi-v4";
+const SHELL = ["./", "index.html", "app.css?v=4", "app.js?v=4", "config.js?v=4", "manifest.webmanifest",
                "icons/icon-192.png", "icons/apple-touch-icon.png"];
 
 self.addEventListener("install", e => {
