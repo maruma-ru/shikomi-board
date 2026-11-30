@@ -14,8 +14,16 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "8（単位で入力）";
-const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo"};
+const APP_VERSION = "9（使う見込み）";
+const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo",
+  useLunchWd:"use_lunch_weekday", useLunchPre:"use_lunch_pre", useDinnerWd:"use_dinner_weekday", useDinnerPre:"use_dinner_pre"};
+const USE_KEYS = [
+  {k:"useLunchWd",  meal:"lunch",  type:"weekday", label:"ランチ 平日"},
+  {k:"useLunchPre", meal:"lunch",  type:"pre",     label:"ランチ 休日前"},
+  {k:"useDinnerWd", meal:"dinner", type:"weekday", label:"ディナー 平日"},
+  {k:"useDinnerPre",meal:"dinner", type:"pre",     label:"ディナー 休日前"}
+];
+function useKey(meal, type){ return USE_KEYS.find(u=>u.meal===meal && u.type===type).k; }
 
 /* ---------- state ---------- */
 const cfg = window.SHIKOMI_CONFIG || {};
@@ -93,22 +101,25 @@ function dayType(date){
 }
 
 /* the priority + quantity engine */
-function judge(item, stock, type){
+// need = threshold + what the coming service is expected to use − stock
+function judge(item, stock, type, meal){
   const th = nz(type==="pre"?item.thPre:item.thWeekday, 0);
-  if(stock==null) return {th, stock:null, level:"unk", need:null, score:0, ratio:null};
-  const short = Math.max(0, th - stock);
+  const use = meal ? Math.max(0, nz(item[useKey(meal, type)], 0)) : 0;
+  const target = th + use;
+  if(stock==null) return {th, use, target, stock:null, level:"unk", need:null, score:0, ratio:null};
+  const short = Math.max(0, target - stock);
   let need = short;
   const batch = nz(item.batch,0);
   if(short>0 && batch>0) need = Math.ceil(short/batch - 1e-9)*batch;
-  const ratio = th>0 ? stock/th : 1;
+  const ratio = target>0 ? stock/target : 1;
   const weight = Math.min(5, Math.max(1, nz(item.weight,3)));
-  const score = th>0 ? Math.max(0,1-ratio)*weight : 0;
+  const score = target>0 ? Math.max(0,1-ratio)*weight : 0;
   let level;
   if(short<=0) level="ok";
   else if(ratio<=settings.emptyRatio || score>=settings.hiScore) level="high";
   else if(score>=settings.midScore) level="mid";
   else level="low";
-  return {th, stock, level, need, score, ratio, short};
+  return {th, use, target, stock, level, need, score, ratio, short};
 }
 
 /* ---------- writes: one at a time per record ---------- */
@@ -122,6 +133,7 @@ function onWriteErr(e){
   const status = e && (e.status || e.code);
   if(!navigator.onLine) toast("オフラインのため保存できませんでした。通信が戻ったらもう一度");
   else if(status===401 || status==="PGRST301" || status==="42501") toast("ログインの期限が切れました。もう一度ログインしてください");
+  else if(status==="42703" || status==="PGRST204") toast("データベースの更新が必要です。Supabase で migrate-v9-usage.sql を実行してください");
   else toast("保存に失敗しました（"+(e && e.message ? e.message : "通信エラー")+"）");
   refreshAll();
   throw e;
@@ -130,7 +142,8 @@ function onWriteErr(e){
 /* ---------- reads ---------- */
 function rowToItem(r){
   return {id:r.id, name:r.name, cat:r.cat, unit:r.unit, weight:r.weight, thWeekday:r.th_weekday, thPre:r.th_pre,
-          batch:r.batch, step:r.step, memo:r.memo||"", order:r.sort, sample:r.sample};
+          batch:r.batch, step:r.step, memo:r.memo||"", order:r.sort, sample:r.sample,
+          useLunchWd:r.use_lunch_weekday, useLunchPre:r.use_lunch_pre, useDinnerWd:r.use_dinner_weekday, useDinnerPre:r.use_dinner_pre};
 }
 async function loadMemberships(){
   const {data, error} = await sb.from("members").select("role, store_id, stores(id, name)");
@@ -201,11 +214,12 @@ async function openStore(s){
   items = []; itemsLoaded = false; settings = Object.assign({}, DEFAULT_SETTINGS);
   Object.keys(docs).forEach(k=>delete docs[k]);
   if(!isManager()) view.tab = "today";
-  view.step = null; acctOpen = false; logRows = null;
+  view.step = null; acctOpen = false; logRows = null; usageRows = null;
   render();
   await guarded(()=>Promise.all([loadItems(), loadSettings(), loadDay()]));
   if(store!==s) return;                 // switched again while loading
   itemsLoaded = true;
+  if(view.tab==="items") loadUsage();
   queueRender(true);
   const f = {filter:"store_id=eq."+s.id};
   channel = sb.channel("shikomi-"+s.id)
@@ -273,7 +287,7 @@ function prepProgress(meal){
   if(src===undefined) return {loading:true, required:[], pending:[], skipped:0};
   if(!src) return {noStock:true, required:[], pending:[], skipped:0};   // stock unknown: nothing can be required
   const dt = dayType(view.date).type;
-  const required = items.filter(it=>{ const l=judge(it, num(src.values&&src.values[it.id]), dt).level; return l==="high"||l==="mid"||l==="low"; });
+  const required = items.filter(it=>{ const l=judge(it, num(src.values&&src.values[it.id]), dt, meal).level; return l==="high"||l==="mid"||l==="low"; });
   const done = (docs[prepPath(view.date,meal)]||{}).done||{};
   return {required, pending: required.filter(it=>!done[it.id]), skipped: required.filter(it=>entryStatus(done[it.id])==="skipped").length};
 }
@@ -423,7 +437,7 @@ function renderPrep(step, type){
   const qtyDraft = prepQty[pPath]||{};
   const rows = items.map(it=>{
     const stock = srcDoc && srcDoc.values ? num(srcDoc.values[it.id]) : null;
-    return {it, j:judge(it, stock, type)};
+    return {it, j:judge(it, stock, type, step.meal)};
   });
   rows.sort((a,b)=>LV[a.j.level].rank-LV[b.j.level].rank || b.j.score-a.j.score || nz(a.it.order,0)-nz(b.it.order,0));
   const active = rows.filter(r=>r.j.level!=="ok");
@@ -436,7 +450,7 @@ function renderPrep(step, type){
   const countStep = STEPS.find(s=>s.kind==="count" && s.meal===step.meal);
 
   let h = `<section class="sec-head"><h2>${step.time} ${esc(step.label)}</h2>
-    <span class="sub">在庫は ${esc(src.label)} の入力値 ・ ${type==="pre"?"休日前":"平日"}の閾値で計算</span></section>`;
+    <span class="sub">在庫は ${esc(src.label)} の入力値 ・ ${type==="pre"?"休日前":"平日"}の閾値＋使う見込みで計算</span></section>`;
   if(srcDoc===undefined) h += `<div class="banner">在庫を読み込み中…</div>`;
   else if(!srcDoc) h += `<div class="banner warn"><b>${esc(md(src.date))} ${src.label.slice(-5)} の在庫が未入力です</b><span>在庫が分からないため必要量を出せません。閾値を目安に仕込むか、先に在庫を入力してください。</span><button class="btn primary" data-act="goto" data-date="${src.date}" data-key="${src.step}">在庫を入力する</button></div>`;
   h += `<div class="summary">
@@ -462,10 +476,10 @@ function renderPrep(step, type){
 function prepRow(r, done, qtyDraft, pPath){
   const it=r.it, j=r.j, lv=LV[j.level], d=done[it.id], st=entryStatus(d);
   const unit = esc(it.unit||"");
-  const pct = j.stock==null||!j.th ? 0 : Math.min(100, Math.round(j.stock/j.th*100));
+  const pct = j.stock==null||!j.target ? 0 : Math.min(100, Math.round(j.stock/j.target*100));
   const batch = nz(it.batch,0), byBatch = batch>0, step = nz(it.step,0) || 1;
   // amount to prep, in the item's own unit; for fixed-batch items it is a whole number of batches
-  const amount = j.need!=null ? j.need : (byBatch ? Math.ceil(nz(j.th,0)/batch - 1e-9)*batch : nz(j.th,0));
+  const amount = j.need!=null ? j.need : (byBatch ? Math.ceil(nz(j.target,0)/batch - 1e-9)*batch : nz(j.target,0));
   const nBatch = byBatch ? Math.round(amount/batch) : null;
   const suggested = amount>0 ? fmt(amount) : "";
   const savedAmt = st==="done" ? (d.amount!=null ? fmt(num(d.amount)) : (d.qty||"")) : null;
@@ -480,7 +494,7 @@ function prepRow(r, done, qtyDraft, pPath){
   return `<div class="row b-${j.level} ${st==="done"?"is-done":""} ${st==="skipped"?"is-skipped":""}">
     <div class="lvchip lv-${j.level}" title="優先度スコア ${fmt(j.score)}">${lv.t}<small>${lv.s}</small></div>
     <div class="nm">${esc(it.name||"(名前なし)")}${it.sample?`<span class="tag">例</span>`:""}<span class="cat">${esc(it.cat||"")}${it.cat?" ・ ":""}重み ${nz(it.weight,3)}</span>${it.memo?`<span class="memo">${esc(it.memo)}</span>`:""}</div>
-    <div class="gauge"><span class="nums num">在庫 <b>${j.stock==null?"未入力":fmt(j.stock)}</b> / 閾値 ${fmt(j.th)} ${unit}</span><span class="bar"><i style="width:${pct}%"></i></span></div>
+    <div class="gauge"><span class="nums num">在庫 <b>${j.stock==null?"未入力":fmt(j.stock)}</b> / ${j.use>0?"必要":"閾値"} ${fmt(j.target)} ${unit}</span><span class="bar"><i style="width:${pct}%"></i></span>${j.use>0?`<span class="usebd num">閾値 ${fmt(j.th)} ＋ 営業で使う見込み ${fmt(j.use)}</span>`:""}</div>
     <div class="needc">${needHtml}</div>
     <div class="act">
       ${st==="skipped" ? "" : ctrl}
@@ -537,7 +551,8 @@ function renderCount(step, type){
 function renderItems(){
   let h = `<section class="sec-head"><h2>仕込み食材マスタ</h2><span class="sub">変更は入力欄から離れた時点で保存されます</span></section>
   <details class="help-d"><summary>各項目の意味</summary><dl class="help-dl">
-    <dt>平日 閾値 / 休日前 閾値</dt><dd>その営業の前に用意しておきたい量（単位の数）。</dd>
+    <dt>平日 閾値 / 休日前 閾値</dt><dd>その営業の前に用意しておきたい量（単位の数）。「使う見込み」を入れた食材では、営業が終わっても残しておきたい量。</dd>
+    <dt>営業中に使う見込み</dt><dd>その営業の間に減る量。入れると、仕込む量 ＝ 閾値 ＋ 使う見込み − 在庫 で計算します（例：味玉がランチで 30 個減るなら、ランチ 平日に 30）。空欄なら 0 として計算します。下の「実績」は、直近 4 週間の記録から出した 1 回あたりの平均（前の在庫 ＋ 仕込んだ量 − 営業後の在庫）です。</dd>
     <dt>重み</dt><dd>1〜5。5 が欠けると一番困る食材。優先度の計算に使います。</dd>
     <dt>1回の量</dt><dd>1回の仕込みで作る量。入れると、仕込む量をその倍数に切り上げ、「2回分」のように添えて表示します（例：1回で 2kg 作るなら 2）。空欄なら足りない量をそのまま表示します。</dd>
     <dt>刻み</dt><dd>在庫入力と仕込んだ量の ＋／− ボタン 1回で増減する量。</dd>
@@ -563,6 +578,10 @@ function renderItems(){
           </div>
           <button class="del ${pendingDelete===it.id?"arm":""}" data-act="del" data-id="${id}" aria-label="${esc(it.name)}を削除">${pendingDelete===it.id?"削除する":"✕"}</button>
         </div>
+        <div class="mc-use"><span class="mu-h">営業中に使う見込み</span>
+          ${USE_KEYS.map(u=>{ const a = usageAvg(it.id, u.meal, u.type);
+            return `<label class="mf mf-use" for="ed-${id}-${u.k}"><span>${u.label}</span><input id="ed-${id}-${u.k}" class="num" data-act="edit" data-id="${id}" data-k="${u.k}" value="${esc(it[u.k]==null?"":it[u.k])}" inputmode="decimal" placeholder="0"><small class="actual num">${usageRows===null?"実績 読込中":a?`実績 ${fmt(a.avg)}（${a.n}回）`:"実績 なし"}</small></label>`; }).join("")}
+        </div>
         <label class="mf mf-memo" for="ed-${id}-memo"><span>メモ</span><textarea id="ed-${id}-memo" data-act="edit" data-id="${id}" data-k="memo" rows="1" placeholder="仕込み画面に表示（例：前日に解凍する）">${esc(it.memo||"")}</textarea></label>
       </div>`;
     });
@@ -571,6 +590,52 @@ function renderItems(){
   h += `<div class="daybar"><button class="btn primary" data-act="addItem">＋ 食材を追加</button>
     ${items.some(i=>i.sample)?`<button class="btn" data-act="delSamples">「例」の食材をまとめて削除</button>`:""}</div>`;
   return h;
+}
+
+/* ---------- actual usage per service, from the records (managers, master screen) ---------- */
+// usage of one service = stock before it + amount prepped for it − stock after it
+let usageRows = null;
+async function loadUsage(){
+  if(!ready() || !store) return;
+  const s = store, today = ymd(new Date()), from = addDays(today, -28);
+  const [c, p] = await Promise.all([
+    sb.from("counts").select("id, day, meal, vals").eq("store_id", sid()).gte("day", addDays(from,-1)),
+    sb.from("prep").select("id, day, meal, done").eq("store_id", sid()).gte("day", from)
+  ]);
+  if(store!==s) return;
+  if(c.error || p.error){ usageRows = {}; queueRender(true); return; }
+  const cnt = {}, prp = {};
+  (c.data||[]).forEach(r=>{ cnt[r.id] = r.vals||{}; });
+  (p.data||[]).forEach(r=>{ prp[r.id] = r.done||{}; });
+  const prepped = (done, id)=>{
+    const e = done && done[id];
+    if(!e || entryStatus(e)!=="done") return 0;
+    const a = num(e.amount); if(a!=null) return a;
+    const q = num(e.qty); if(q!=null) return q;
+    return 0;
+  };
+  const acc = {};   // itemId -> {"lunch|weekday": [sum, n], ...}
+  for(let d = from; d <= today; d = addDays(d,1)){
+    const type = dayType(d).type;
+    [["lunch", addDays(d,-1)+"_dinner", d+"_lunch"], ["dinner", d+"_lunch", d+"_dinner"]].forEach(([meal, bId, aId])=>{
+      const before = cnt[bId], after = cnt[aId];
+      if(!before || !after) return;
+      items.forEach(it=>{
+        const b = num(before[it.id]), a = num(after[it.id]);
+        if(b==null || a==null) return;
+        const used = b + prepped(prp[d+"_"+meal], it.id) - a;
+        if(used < 0) return;                       // the numbers don't add up (miscount): leave it out
+        const k = meal+"|"+type, m = acc[it.id] = acc[it.id] || {};
+        m[k] = m[k] || [0,0]; m[k][0] += used; m[k][1]++;
+      });
+    });
+  }
+  usageRows = acc;
+  queueRender(true);
+}
+function usageAvg(id, meal, type){
+  const m = usageRows && usageRows[id] && usageRows[id][meal+"|"+type];
+  return m && m[1] ? {avg: m[0]/m[1], n: m[1]} : null;
 }
 
 /* ---------- 仕込み記録 (managers): what was prepped and what was missed ---------- */
@@ -684,6 +749,7 @@ document.addEventListener("click", e=>{
   if(b.closest(".tabs") || act==="tab"){
     view.tab = isManager() ? b.dataset.tab : "today"; pendingDelete=null; pendingLogout=false; render(); window.scrollTo(0,0);
     if(view.tab==="log") loadLog();
+    if(view.tab==="items") loadUsage();
     return;
   }
   if(act==="logDays"){ logDays = +b.dataset.n; loadLog(); return; }
@@ -835,7 +901,7 @@ function addItem(){
 function editItem(id, k, raw){
   if(!ready() || !isManager() || !ITEM_COLS[k]) return;
   let v = raw;
-  if(["weight","thWeekday","thPre","batch","step"].includes(k)){ v = num(raw); if(v!=null&&v<0) v=0; }
+  if(["weight","thWeekday","thPre","batch","step","useLunchWd","useLunchPre","useDinnerWd","useDinnerPre"].includes(k)){ v = num(raw); if(v!=null&&v<0) v=0; }
   if(k==="weight") v = Math.min(5, Math.max(1, Math.round(v||3)));
   if(k==="memo") v = String(raw).trim();
   const it = items.find(x=>x.id===id); if(it){ it[k]=v; it.sample=false; }

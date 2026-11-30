@@ -234,6 +234,11 @@ table.ed textarea{width:100%;min-height:44px;border:1px solid var(--line);border
 .mf-weight{flex:0 0 4.2em}
 .mf-thWeekday,.mf-thPre,.mf-batch{flex:0 0 5.2em}
 .mf-step{flex:0 0 4.4em}
+.mc-use{display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px 8px}
+.mc-use .mu-h{font-size:.72rem;font-weight:700;color:var(--muted);align-self:center;flex:0 0 auto;min-width:8.5em}
+.mf-use{flex:0 1 7.6em}
+.mf-use .actual{font-size:.68rem;color:var(--muted);white-space:nowrap}
+.gauge .usebd{font-size:.78rem;color:var(--muted)}
 .mf-memo{flex-direction:row;align-items:center;gap:8px}
 .mf-memo>span{flex:none}
 .mf textarea{height:auto;min-height:34px;padding:6px 8px;font-size:.9rem;line-height:1.4;resize:none;overflow:hidden}
@@ -259,6 +264,8 @@ table.ed textarea{width:100%;min-height:44px;border:1px solid var(--line);border
 }
 @media (max-width:600px){
   .help-dl{grid-template-columns:1fr}
+  .mc-use .mu-h{flex-basis:100%}
+  .mf-use{flex:1 1 40%}
 }
 
 /* ---------- v7: done / skipped entries, count lock, record screen ---------- */

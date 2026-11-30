@@ -30,6 +30,10 @@ create table if not exists public.items (
   th_pre      numeric,                               -- 休日前の閾値
   batch       numeric,                               -- 1回の仕込み量
   step        numeric,                               -- 在庫入力の ± 1回分
+  use_lunch_weekday  numeric,                        -- ランチで使う見込み（平日）
+  use_lunch_pre      numeric,                        -- ランチで使う見込み（休日前）
+  use_dinner_weekday numeric,                        -- ディナーで使う見込み（平日）
+  use_dinner_pre     numeric,                        -- ディナーで使う見込み（休日前）
   memo        text    not null default '',           -- メモ（仕込み画面に表示）
   sort        int     not null default 0,            -- 並び順
   sample      boolean not null default false,        -- 例として入れた食材
@@ -66,6 +70,12 @@ create table if not exists public.settings (
   updated_at  timestamptz not null default now(),
   primary key (store_id, id)
 );
+
+-- 古い版で作ったテーブルにも、使う見込みの列を足す
+alter table public.items add column if not exists use_lunch_weekday  numeric;
+alter table public.items add column if not exists use_lunch_pre      numeric;
+alter table public.items add column if not exists use_dinner_weekday numeric;
+alter table public.items add column if not exists use_dinner_pre     numeric;
 
 create index if not exists items_store_idx  on public.items (store_id, sort);
 create index if not exists counts_day_idx   on public.counts (store_id, day);
