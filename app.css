@@ -373,3 +373,16 @@ table.ed textarea{width:100%;min-height:44px;border:1px solid var(--line);border
 .notice-plan{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;border:2px dashed var(--accent);border-radius:var(--r);padding:10px 14px;color:var(--muted)}
 .notice-plan b{color:var(--accent);margin-right:8px}
 .notice-plan span{flex:1 1 16em;min-width:0}
+
+/* 店長コメント: 画像ありは「左に文章・右に画像」 */
+.notice.has-img{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto 1fr auto;grid-template-areas:"l img" "t img" "s img";align-items:start;gap:10px 20px}
+.notice.has-img .nt-l{grid-area:l;justify-self:start}
+.notice.has-img .nt-t{grid-area:t;align-self:center}
+.notice.has-img .nt-side{grid-area:s}
+.notice.has-img .nt-img{grid-area:img;grid-column:auto;justify-self:end;align-items:center}
+.notice.has-img .nt-img img{max-height:210px;max-width:min(420px,40vw)}
+@media (max-width:640px){
+  .notice.has-img{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-template-areas:"l" "t" "s" "img"}
+  .notice.has-img .nt-img{justify-self:start;align-items:flex-start}
+  .notice.has-img .nt-img img{max-width:100%;max-height:190px}
+}
