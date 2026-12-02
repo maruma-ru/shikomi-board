@@ -358,3 +358,18 @@ table.ed textarea{width:100%;min-height:44px;border:1px solid var(--line);border
   .notice .nt-l{justify-self:start}
   .notice .nt-t{font-size:1.2rem}
 }
+
+/* 店長コメント: 画像・予約 */
+.notice .nt-img{grid-column:1/-1;justify-self:start;display:flex;flex-direction:column;align-items:flex-start;gap:4px;border:0;padding:0;background:transparent;color:inherit;cursor:zoom-in;max-width:100%}
+.notice .nt-img img{display:block;max-width:100%;max-height:190px;width:auto;height:auto;border-radius:8px;background:var(--surface)}
+.notice .nt-img span{font-size:.8rem;opacity:.85}
+.lightbox{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.82);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:calc(16px + env(safe-area-inset-top,0px)) max(16px,env(safe-area-inset-right,0px)) calc(16px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));cursor:zoom-out}
+.lightbox img{max-width:100%;max-height:calc(100% - 40px);object-fit:contain;border-radius:8px}
+.lightbox span{color:#fff;font-size:.9rem}
+.ne-img img{max-height:96px;max-width:180px;border-radius:6px;border:1px solid var(--line)}
+.ne-img label.btn{display:inline-flex;align-items:center}
+.ne-date{display:inline-flex;align-items:center;gap:6px;font-size:.9rem;color:var(--muted)}
+.ne-date input{height:42px;border:1px solid var(--line);border-radius:8px;background:var(--bg);padding:0 8px;font:inherit;color:var(--ink)}
+.notice-plan{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;border:2px dashed var(--accent);border-radius:var(--r);padding:10px 14px;color:var(--muted)}
+.notice-plan b{color:var(--accent);margin-right:8px}
+.notice-plan span{flex:1 1 16em;min-width:0}

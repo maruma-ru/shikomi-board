@@ -1,7 +1,7 @@
 // 仕込みボードの画面ファイルをキャッシュして、通信が不安定でも画面が開けるようにする。
 // データ（Supabase）はキャッシュしない。
 // 更新したら CACHE の番号と、index.html の ?v= の番号を上げる。
-const CACHE = "shikomi-v11";
+const CACHE = "shikomi-v12";
 const SHELL = ["./", "index.html", "app.css?v=10", "app.js?v=10", "config.js?v=10", "manifest.webmanifest",
                "icons/icon-192.png", "icons/apple-touch-icon.png"];
 

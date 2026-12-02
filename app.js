@@ -14,7 +14,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "11（店長コメント）";
+const APP_VERSION = "12（店長コメントに画像・期間）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo",
   useLunchWd:"use_lunch_weekday", useLunchPre:"use_lunch_pre", useDinnerWd:"use_dinner_weekday", useDinnerPre:"use_dinner_pre"};
 const USE_KEYS = [
@@ -49,7 +49,8 @@ let store = null;           // the store being worked on
 let membershipLoaded = false;
 let acctOpen = false;
 let noticeEdit = false;      // manager is writing the 店長コメント
-let noticeDraft = null;      // {text, span} while editing
+let noticeDraft = null;      // {text, img, span, from, until, err, busy} while editing
+let noticeZoom = false;      // the notice image is shown full screen
 const ROLE_LABEL = {staff:"スタッフ", manager:"店長"};
 function isManager(){ return !!(store && store.role==="manager"); }
 function sid(){ return store ? store.id : null; }
@@ -447,44 +448,97 @@ function renderToday(){
 }
 
 /* ---------- 店長コメント (one notice per store, shown at the top for everyone) ---------- */
-function activeNotice(){
-  const n = settings.notice;
-  if(!n || !n.text) return null;
-  if(n.until && ymd(new Date()) > n.until) return null;   // expired
-  return n;
+// settings.notice = {text, img (data:image URL or ""), from ("YYYY-MM-DD" or null), until (same or null), at}
+function noticeState(n){
+  if(!n || (!n.text && !n.img)) return null;
+  const t = ymd(new Date());
+  if(n.until && t > n.until) return "expired";
+  if(n.from && t < n.from) return "future";
+  return "active";
 }
-const NOTICE_SPANS = [["today","今日だけ"],["tomorrow","明日まで"],["none","消すまで"]];
-function noticeSpanOf(n){ if(!n) return "today"; if(!n.until) return "none"; return n.until===ymd(new Date()) ? "today" : "tomorrow"; }
+function activeNotice(){ const n = settings.notice; return noticeState(n)==="active" ? n : null; }
+function safeImg(u){ return typeof u==="string" && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(u) ? u : ""; }
+const NOTICE_SPANS = [["today","今日だけ"],["tomorrow","明日まで"],["range","日付を指定"],["none","消すまで"]];
+function noticeSpanOf(n){
+  const t = ymd(new Date());
+  if(!n) return "today";
+  if(!n.until) return "none";
+  if(n.from && n.from!==t) return "range";
+  return n.until===t ? "today" : n.until===addDays(t,1) ? "tomorrow" : "range";
+}
+function noticeSpanLabel(n){
+  const t = ymd(new Date());
+  if(!n.until) return "";
+  if(n.from && n.from>t) return md(n.from)+"〜"+md(n.until);
+  return n.until===t ? "今日だけ" : md(n.until)+"まで";
+}
 function renderNotice(){
-  const n = activeNotice(), mgr = isManager();
+  const n = settings.notice, st = noticeState(n), mgr = isManager();
   if(mgr && noticeEdit && noticeDraft){
-    const d = noticeDraft;
+    const d = noticeDraft, img = safeImg(d.img);
     return `<form class="notice-ed" id="noticeForm">
       <label class="ne-h" for="notice-text">店長コメント<small>この店舗の全員の画面のいちばん上に出ます</small></label>
-      <textarea id="notice-text" data-act="noticeText" rows="3" maxlength="300" placeholder="例：今日は LINE クーポンが出ています！ 味玉が多めに出そうです">${esc(d.text)}</textarea>
+      <textarea id="notice-text" data-act="noticeText" rows="2" maxlength="300" placeholder="例：LINE クーポン実施中です！ 味玉が多めに出そうです">${esc(d.text)}</textarea>
+      <div class="ne-row ne-img">
+        ${img ? `<img src="${img}" alt="添付した画像">` : ""}
+        <label class="btn" for="notice-file">${d.busy ? "画像を読み込み中…" : img ? "画像を変える" : "画像をつける"}</label>
+        <input id="notice-file" type="file" accept="image/*" data-act="noticeFile" hidden>
+        ${img ? `<button type="button" class="btn" data-act="noticeImgOff">画像を外す</button>` : `<span class="ne-l">クーポンやチラシの画像（任意）</span>`}
+      </div>
       <div class="ne-row"><span class="ne-l">表示する期間</span>${NOTICE_SPANS.map(([k,l])=>`<button type="button" class="nchip" data-act="noticeSpan" data-k="${k}" aria-pressed="${d.span===k}">${l}</button>`).join("")}</div>
-      <div class="ne-row"><button type="submit" class="btn primary">表示する</button><button type="button" class="btn" data-act="noticeCancel">やめる</button>${n?`<button type="button" class="btn ne-clear" data-act="noticeClear">コメントを消す</button>`:""}</div>
+      ${d.span==="range" ? `<div class="ne-row"><label class="ne-date" for="notice-from">開始<input id="notice-from" type="date" data-act="noticeFrom" value="${esc(d.from)}"></label><span>〜</span><label class="ne-date" for="notice-until">終了<input id="notice-until" type="date" data-act="noticeUntil" value="${esc(d.until)}"></label></div>` : ""}
+      ${d.err ? `<p class="err">${esc(d.err)}</p>` : ""}
+      <div class="ne-row"><button type="submit" class="btn primary" ${d.busy?"disabled":""}>表示する</button><button type="button" class="btn" data-act="noticeCancel">やめる</button>${n?`<button type="button" class="btn ne-clear" data-act="noticeClear">コメントを消す</button>`:""}</div>
     </form>`;
   }
-  if(n){
-    const span = !n.until ? "" : n.until===ymd(new Date()) ? "今日だけ" : md(n.until)+"まで";
-    return `<section class="notice" aria-label="店長コメント">
+  if(st==="active"){
+    const span = noticeSpanLabel(n), img = safeImg(n.img);
+    return `<section class="notice ${img?"has-img":""}" aria-label="店長コメント">
       <span class="nt-l">店長から</span>
-      <p class="nt-t">${esc(n.text)}</p>
+      <p class="nt-t">${esc(n.text||"")}</p>
       <span class="nt-side">${span?`<span class="nt-m">${esc(span)}</span>`:""}${mgr?`<button class="btn nt-e" data-act="noticeEdit">編集</button>`:""}</span>
-    </section>`;
+      ${img ? `<button class="nt-img" data-act="zoomNotice" aria-label="画像を大きく表示"><img src="${img}" alt="店長コメントの画像"><span>タップで大きく表示</span></button>` : ""}
+    </section>${noticeZoom && img ? `<div class="lightbox" data-act="zoomClose" role="dialog" aria-label="画像を拡大表示"><img src="${img}" alt="店長コメントの画像"><span>タップで閉じる</span></div>` : ""}`;
   }
-  return mgr ? `<button class="notice-add" data-act="noticeEdit">＋ 店長コメントを書く<small>クーポンや今日の注意など。全員の画面の上に目立つように出ます</small></button>` : "";
+  if(mgr && st==="future")
+    return `<div class="notice-plan"><span><b>予約中の店長コメント</b>${esc(md(n.from))}から表示されます：${esc((n.text||"画像のみ").slice(0,40))}</span><button class="btn" data-act="noticeEdit">編集</button></div>`;
+  return mgr ? `<button class="notice-add" data-act="noticeEdit">＋ 店長コメントを書く<small>クーポンや今日の注意など。画像もつけられます。全員の画面の上に目立つように出ます</small></button>` : "";
+}
+// shrink a photo so it fits comfortably in the settings row (long edge 1400px, about 300KB or less)
+function readNoticeImage(file){
+  return new Promise((resolve, reject)=>{
+    const url = URL.createObjectURL(file), im = new Image();
+    im.onload = ()=>{
+      URL.revokeObjectURL(url);
+      const scale = Math.min(1, 1400/Math.max(im.naturalWidth, im.naturalHeight));
+      const c = document.createElement("canvas");
+      c.width = Math.round(im.naturalWidth*scale); c.height = Math.round(im.naturalHeight*scale);
+      const g = c.getContext("2d"); g.fillStyle="#fff"; g.fillRect(0,0,c.width,c.height); g.drawImage(im,0,0,c.width,c.height);
+      let q = 0.85, out = c.toDataURL("image/jpeg", q);
+      while(out.length > 420000 && q > 0.45){ q -= 0.1; out = c.toDataURL("image/jpeg", q); }
+      resolve(out);
+    };
+    im.onerror = ()=>{ URL.revokeObjectURL(url); reject(new Error("画像を読み込めませんでした（JPEG・PNG・WebP の画像を選んでください）")); };
+    im.src = url;
+  });
 }
 function saveNotice(){
-  if(!isManager() || !noticeDraft) return;
-  const text = noticeDraft.text.trim();
-  if(!text){ clearNotice(); return; }
+  if(!isManager() || !noticeDraft || noticeDraft.busy) return;
+  const d = noticeDraft, text = d.text.trim(), img = safeImg(d.img);
+  if(!text && !img){ clearNotice(); return; }
   const today = ymd(new Date());
-  const until = noticeDraft.span==="today" ? today : noticeDraft.span==="tomorrow" ? addDays(today,1) : null;
+  let from = null, until = null;
+  if(d.span==="today") until = today;
+  else if(d.span==="tomorrow") until = addDays(today,1);
+  else if(d.span==="range"){
+    if(!d.from || !d.until){ d.err = "開始日と終了日を選んでください"; render(); return; }
+    if(d.until < d.from){ d.err = "終了日は開始日より後にしてください"; render(); return; }
+    if(d.until < today){ d.err = "終了日が過ぎています"; render(); return; }
+    from = d.from; until = d.until;
+  }
   noticeEdit = false; noticeDraft = null;
-  saveSettings({notice:{text, until, at:new Date().toISOString()}});
-  toast("店長コメントを表示しました");
+  saveSettings({notice:{text, img, from, until, at:new Date().toISOString()}});
+  toast(from && from > today ? md(from)+"から表示します" : "店長コメントを表示しました");
 }
 function clearNotice(){
   noticeEdit = false; noticeDraft = null;
@@ -990,6 +1044,7 @@ document.addEventListener("submit", async e=>{
   } else { loginError = ""; lsSet("shikomi:lastEmail", email); }
 });
 
+document.addEventListener("keydown", e=>{ if(e.key==="Escape" && noticeZoom){ noticeZoom=false; render(); } });
 document.addEventListener("click", e=>{
   if(e.target.closest("#acct")){ acctOpen=!acctOpen; pendingLogout=false; renderAccount(); return; }
   if(acctOpen && !e.target.closest("#acctmenu")){ acctOpen=false; pendingLogout=false; renderAccount(); }
@@ -1006,15 +1061,20 @@ document.addEventListener("click", e=>{
     if(view.tab==="items") loadUsage();
     return;
   }
+  if(act==="zoomNotice"){ noticeZoom=true; render(); return; }
+  if(act==="zoomClose"){ noticeZoom=false; render(); return; }
   if(act && act.startsWith("notice")){
     if(!isManager()) return;
     if(act==="noticeEdit"){
-      const n = activeNotice();
-      noticeEdit = true; noticeDraft = {text: n ? n.text : "", span: noticeSpanOf(n)};
+      const n = noticeState(settings.notice)==="expired" ? null : settings.notice, td = ymd(new Date());
+      noticeEdit = true;
+      noticeDraft = {text: n ? (n.text||"") : "", img: n ? safeImg(n.img) : "", span: noticeSpanOf(n),
+                     from: n && n.from ? n.from : td, until: n && n.until ? n.until : addDays(td,3), err:"", busy:false};
       render(); const t=document.getElementById("notice-text"); if(t){ t.focus(); t.setSelectionRange(t.value.length,t.value.length); }
       return;
     }
-    if(act==="noticeSpan"){ if(noticeDraft){ noticeDraft.span=b.dataset.k; render(); } return; }
+    if(act==="noticeSpan"){ if(noticeDraft){ noticeDraft.span=b.dataset.k; noticeDraft.err=""; render(); } return; }
+    if(act==="noticeImgOff"){ if(noticeDraft){ noticeDraft.img=""; render(); } return; }
     if(act==="noticeCancel"){ noticeEdit=false; noticeDraft=null; render(); return; }
     if(act==="noticeClear") return clearNotice();
     return;
@@ -1084,11 +1144,22 @@ document.addEventListener("input", e=>{
   if(t.matches && t.matches(".mf-memo textarea")) fitTextarea(t);
   if(t.dataset.act==="cval") setDraft(t.dataset.path, t.dataset.id, t.value);
   if(t.dataset.act==="noticeText" && noticeDraft) noticeDraft.text = t.value;
+  if(t.dataset.act==="noticeFrom" && noticeDraft){ noticeDraft.from = t.value; noticeDraft.err = ""; }
+  if(t.dataset.act==="noticeUntil" && noticeDraft){ noticeDraft.until = t.value; noticeDraft.err = ""; }
   if(t.dataset.act==="pqty"){ (prepQty[t.dataset.path]=prepQty[t.dataset.path]||{})[t.dataset.id]=t.value; }
 });
 document.addEventListener("change", e=>{
   const t = e.target;
   if(t.dataset.act==="aStoreName" || t.dataset.act==="aRole") return adminChange(t);
+  if(t.dataset.act==="noticeFile"){
+    const f = t.files && t.files[0];
+    if(!f || !noticeDraft || !isManager()) return;
+    noticeDraft.busy = true; noticeDraft.err = ""; render();
+    readNoticeImage(f).then(u=>{ if(noticeDraft){ noticeDraft.img = u; } })
+      .catch(err=>{ if(noticeDraft) noticeDraft.err = err.message; })
+      .finally(()=>{ if(noticeDraft){ noticeDraft.busy = false; render(); } });
+    return;
+  }
   if((t.dataset.act==="edit" || t.dataset.act==="rule") && !isManager()) return;
   if(t.dataset.act==="edit") return editItem(t.dataset.id, t.dataset.k, t.value);
   if(t.dataset.act==="rule"){ const v=num(t.value); if(v!=null&&v>=0) saveSettings({[t.dataset.k]:v}); return; }
