@@ -14,7 +14,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "10（店舗・ユーザ管理）";
+const APP_VERSION = "11（店長コメント）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo",
   useLunchWd:"use_lunch_weekday", useLunchPre:"use_lunch_pre", useDinnerWd:"use_dinner_weekday", useDinnerPre:"use_dinner_pre"};
 const USE_KEYS = [
@@ -48,6 +48,8 @@ let stores = [];            // stores this account belongs to: [{id, name, role}
 let store = null;           // the store being worked on
 let membershipLoaded = false;
 let acctOpen = false;
+let noticeEdit = false;      // manager is writing the 店長コメント
+let noticeDraft = null;      // {text, span} while editing
 const ROLE_LABEL = {staff:"スタッフ", manager:"店長"};
 function isManager(){ return !!(store && store.role==="manager"); }
 function sid(){ return store ? store.id : null; }
@@ -266,7 +268,7 @@ function saveSettings(patch){
   queueRender(true);
   if(!ready() || !isManager()) return;
   const body = {preWeekdays:settings.preWeekdays, holidayEve:settings.holidayEve!==false, overrides:settings.overrides,
-                hiScore:settings.hiScore, midScore:settings.midScore, emptyRatio:settings.emptyRatio};
+                hiScore:settings.hiScore, midScore:settings.midScore, emptyRatio:settings.emptyRatio, notice:settings.notice||null};
   write("settings", ()=>sb.from("settings").upsert({store_id:sid(), id:"main", data:body, updated_at:new Date().toISOString()}, {onConflict:"store_id,id"})).catch(()=>{});
 }
 
@@ -416,7 +418,7 @@ function renderToday(){
   if(!view.step) view.step = autoStep();
   const today = ymd(new Date());
   const dt = dayType(view.date);
-  let h = `<div class="daybar">
+  let h = renderNotice() + `<div class="daybar">
     <button class="btn" data-act="day" data-n="-1" aria-label="前の日">‹ 前日</button>
     <span class="date num">${esc(md(view.date))}${holidayName(view.date)?`<span class="holname">${esc(holidayName(view.date))}</span>`:""}</span>
     <button class="btn" data-act="day" data-n="1" aria-label="次の日">翌日 ›</button>
@@ -442,6 +444,52 @@ function renderToday(){
   }
   const step = stepInfo(view.step);
   return h + (step.kind==="prep" ? renderPrep(step, dt.type) : renderCount(step, dt.type));
+}
+
+/* ---------- 店長コメント (one notice per store, shown at the top for everyone) ---------- */
+function activeNotice(){
+  const n = settings.notice;
+  if(!n || !n.text) return null;
+  if(n.until && ymd(new Date()) > n.until) return null;   // expired
+  return n;
+}
+const NOTICE_SPANS = [["today","今日だけ"],["tomorrow","明日まで"],["none","消すまで"]];
+function noticeSpanOf(n){ if(!n) return "today"; if(!n.until) return "none"; return n.until===ymd(new Date()) ? "today" : "tomorrow"; }
+function renderNotice(){
+  const n = activeNotice(), mgr = isManager();
+  if(mgr && noticeEdit && noticeDraft){
+    const d = noticeDraft;
+    return `<form class="notice-ed" id="noticeForm">
+      <label class="ne-h" for="notice-text">店長コメント<small>この店舗の全員の画面のいちばん上に出ます</small></label>
+      <textarea id="notice-text" data-act="noticeText" rows="3" maxlength="300" placeholder="例：今日は LINE クーポンが出ています！ 味玉が多めに出そうです">${esc(d.text)}</textarea>
+      <div class="ne-row"><span class="ne-l">表示する期間</span>${NOTICE_SPANS.map(([k,l])=>`<button type="button" class="nchip" data-act="noticeSpan" data-k="${k}" aria-pressed="${d.span===k}">${l}</button>`).join("")}</div>
+      <div class="ne-row"><button type="submit" class="btn primary">表示する</button><button type="button" class="btn" data-act="noticeCancel">やめる</button>${n?`<button type="button" class="btn ne-clear" data-act="noticeClear">コメントを消す</button>`:""}</div>
+    </form>`;
+  }
+  if(n){
+    const span = !n.until ? "" : n.until===ymd(new Date()) ? "今日だけ" : md(n.until)+"まで";
+    return `<section class="notice" aria-label="店長コメント">
+      <span class="nt-l">店長から</span>
+      <p class="nt-t">${esc(n.text)}</p>
+      <span class="nt-side">${span?`<span class="nt-m">${esc(span)}</span>`:""}${mgr?`<button class="btn nt-e" data-act="noticeEdit">編集</button>`:""}</span>
+    </section>`;
+  }
+  return mgr ? `<button class="notice-add" data-act="noticeEdit">＋ 店長コメントを書く<small>クーポンや今日の注意など。全員の画面の上に目立つように出ます</small></button>` : "";
+}
+function saveNotice(){
+  if(!isManager() || !noticeDraft) return;
+  const text = noticeDraft.text.trim();
+  if(!text){ clearNotice(); return; }
+  const today = ymd(new Date());
+  const until = noticeDraft.span==="today" ? today : noticeDraft.span==="tomorrow" ? addDays(today,1) : null;
+  noticeEdit = false; noticeDraft = null;
+  saveSettings({notice:{text, until, at:new Date().toISOString()}});
+  toast("店長コメントを表示しました");
+}
+function clearNotice(){
+  noticeEdit = false; noticeDraft = null;
+  saveSettings({notice:null});
+  toast("店長コメントを消しました");
 }
 
 function renderPrep(step, type){
@@ -788,6 +836,7 @@ async function adminSubmit(f){
   }
 }
 document.addEventListener("submit", e=>{
+  if(e.target.id==="noticeForm"){ e.preventDefault(); saveNotice(); return; }
   if(!["aNewStore","aNewUser","aPw"].includes(e.target.id)) return;
   e.preventDefault();
   adminSubmit(e.target);
@@ -957,6 +1006,19 @@ document.addEventListener("click", e=>{
     if(view.tab==="items") loadUsage();
     return;
   }
+  if(act && act.startsWith("notice")){
+    if(!isManager()) return;
+    if(act==="noticeEdit"){
+      const n = activeNotice();
+      noticeEdit = true; noticeDraft = {text: n ? n.text : "", span: noticeSpanOf(n)};
+      render(); const t=document.getElementById("notice-text"); if(t){ t.focus(); t.setSelectionRange(t.value.length,t.value.length); }
+      return;
+    }
+    if(act==="noticeSpan"){ if(noticeDraft){ noticeDraft.span=b.dataset.k; render(); } return; }
+    if(act==="noticeCancel"){ noticeEdit=false; noticeDraft=null; render(); return; }
+    if(act==="noticeClear") return clearNotice();
+    return;
+  }
   if(act==="logDays"){ logDays = +b.dataset.n; loadLog(); return; }
   if(act==="logOnly"){ logOnlySkipped = !logOnlySkipped; render(); return; }
   if(act==="pickStore"){ const s=stores.find(x=>x.id===b.dataset.id); if(s && (!store || s.id!==store.id)) openStore(s); else { acctOpen=false; render(); } return; }
@@ -1021,6 +1083,7 @@ document.addEventListener("input", e=>{
   const t = e.target;
   if(t.matches && t.matches(".mf-memo textarea")) fitTextarea(t);
   if(t.dataset.act==="cval") setDraft(t.dataset.path, t.dataset.id, t.value);
+  if(t.dataset.act==="noticeText" && noticeDraft) noticeDraft.text = t.value;
   if(t.dataset.act==="pqty"){ (prepQty[t.dataset.path]=prepQty[t.dataset.path]||{})[t.dataset.id]=t.value; }
 });
 document.addEventListener("change", e=>{

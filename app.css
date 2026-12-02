@@ -334,3 +334,27 @@ table.ed textarea{width:100%;min-height:44px;border:1px solid var(--line);border
 .mf-role{flex:0 1 9em}
 .adm-acts{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .am-who .role{margin-left:6px}
+
+/* 店長コメント */
+.notice{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px 16px;align-items:center;background:var(--accent);color:var(--accent-ink);border-radius:var(--r);padding:16px 18px;box-shadow:0 2px 10px rgba(0,0,0,.12)}
+.notice .nt-l{font-family:var(--f-head);font-weight:700;font-size:.85rem;letter-spacing:.06em;border:2px solid currentColor;border-radius:999px;padding:2px 12px;white-space:nowrap}
+.notice .nt-t{margin:0;font-family:var(--f-head);font-weight:700;font-size:1.4rem;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+.notice .nt-side{display:flex;align-items:center;gap:10px}
+.notice .nt-m{font-size:.85rem;opacity:.85;white-space:nowrap}
+.notice .nt-e{min-height:40px;background:transparent;border-color:currentColor;color:inherit}
+.notice-add{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;border:2px dashed var(--line);background:transparent;border-radius:var(--r);padding:12px 16px;font-weight:700;color:var(--accent)}
+.notice-add small{font-weight:400;color:var(--muted);font-size:.82rem}
+.notice-ed{display:flex;flex-direction:column;gap:10px;border:2px solid var(--accent);background:var(--surface);border-radius:var(--r);padding:14px 16px}
+.notice-ed .ne-h{font-family:var(--f-head);font-weight:700}
+.notice-ed .ne-h small{font-family:var(--f-body);font-weight:400;color:var(--muted);font-size:.82rem;margin-left:8px}
+.notice-ed textarea{width:100%;min-height:5.5em;border:1px solid var(--line);border-radius:8px;background:var(--bg);padding:10px 12px;font:inherit;font-size:1.1rem;resize:vertical}
+.ne-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ne-l{color:var(--muted);font-size:.9rem;margin-right:4px}
+.nchip{min-height:40px;border-radius:999px;border:1px solid var(--accent);background:var(--surface);color:var(--accent);padding:0 14px;font-weight:700;font-size:.9rem}
+.nchip[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink)}
+.ne-clear{margin-left:auto;color:var(--hi);border-color:var(--hi)}
+@media (max-width:640px){
+  .notice{grid-template-columns:minmax(0,1fr)}
+  .notice .nt-l{justify-self:start}
+  .notice .nt-t{font-size:1.2rem}
+}
