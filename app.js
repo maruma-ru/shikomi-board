@@ -3,10 +3,11 @@
 
 /* ---------- constants ---------- */
 const STEPS = [
-  {key:"prep-lunch",  time:"10:00", label:"ランチ仕込み",   kind:"prep",  meal:"lunch"},
-  {key:"count-lunch", time:"15:00", label:"ランチ後の在庫", kind:"count", meal:"lunch"},
-  {key:"prep-dinner", time:"17:00", label:"ディナー仕込み", kind:"prep",  meal:"dinner"},
-  {key:"count-dinner",time:"21:00", label:"ディナー後の在庫",kind:"count", meal:"dinner"}
+  // time = when the step starts, end = when it should be finished (shown as a range so nobody thinks "by 17:00")
+  {key:"prep-lunch",  time:"10:00", end:"14:30", label:"ランチ仕込み",         kind:"prep",  meal:"lunch"},
+  {key:"count-lunch", time:"14:30", end:"15:00", label:"ランチ後の在庫チェック", kind:"count", meal:"lunch"},
+  {key:"prep-dinner", time:"16:30", end:"21:00", label:"ディナー仕込み",       kind:"prep",  meal:"dinner"},
+  {key:"count-dinner",time:"21:00", end:"22:00", label:"ディナー後の在庫チェック",kind:"count", meal:"dinner"}
 ];
 const WD = ["日","月","火","水","木","金","土"];
 const LV = {
@@ -14,7 +15,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "13（店長コメントの画像を右側に）";
+const APP_VERSION = "14（時間帯の表示）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo",
   useLunchWd:"use_lunch_weekday", useLunchPre:"use_lunch_pre", useDinnerWd:"use_dinner_weekday", useDinnerPre:"use_dinner_pre"};
 const USE_KEYS = [
@@ -276,16 +277,17 @@ function saveSettings(patch){
 /* ---------- step helpers ---------- */
 function autoStep(){
   const now = new Date(), m = now.getHours()*60+now.getMinutes();
-  let i = m < 14*60+30 ? 0 : m < 16*60 ? 1 : m < 20*60+30 ? 2 : 3;
+  let i = m < 14*60+30 ? 0 : m < 16*60+30 ? 1 : m < 21*60 ? 2 : 3;
   const s = STEPS[i];
   if(s.kind==="count" && docs[countPath(view.date,s.meal)] && i<3) i++;
   return STEPS[i].key;
 }
 function stepInfo(key){ return STEPS.find(s=>s.key===key) || STEPS[0]; }
+function spanOf(s){ return s.time+"〜"+s.end; }
 function stockSource(step){
   // lunch prep uses last night's 21:00 count, dinner prep uses today's 15:00 count
-  if(step.meal==="lunch") return {path:countPath(addDays(view.date,-1),"dinner"), date:addDays(view.date,-1), step:"count-dinner", label:"前日 21:00"};
-  return {path:countPath(view.date,"lunch"), date:view.date, step:"count-lunch", label:"本日 15:00"};
+  if(step.meal==="lunch") return {path:countPath(addDays(view.date,-1),"dinner"), date:addDays(view.date,-1), step:"count-dinner", label:"前日のディナー後の在庫チェック"};
+  return {path:countPath(view.date,"lunch"), date:view.date, step:"count-lunch", label:"本日のランチ後の在庫チェック"};
 }
 // a prep entry is "done" (仕込んだ) or "skipped" (仕込めなかった); entries saved before v7 have no status and count as done
 function entryStatus(e){ return e ? (e.status==="skipped" ? "skipped" : "done") : null; }
@@ -435,7 +437,7 @@ function renderToday(){
     const isNow = s.key===autoKey;
     h += `<button class="ticket kind-${s.kind}" role="tab" data-act="step" data-key="${s.key}" aria-current="${s.key===view.step}">
       <span class="st ${isNow&&st.c!=="done"?"now":st.c}">${isNow&&st.c!=="done"?"いま":esc(st.t)}</span>
-      <span class="t num">${s.time}</span><span class="l">${esc(s.label)}</span>
+      <span class="t num">${s.time}<small>〜${s.end}</small></span><span class="l">${esc(s.label)}</span>
       <span class="s">${s.kind==="prep"?"足りない分を仕込む":"残っている量を入力"}${isNow&&st.c!=="done"?" ・ "+esc(st.t):""}</span>
     </button>`;
   });
@@ -566,19 +568,19 @@ function renderPrep(step, type){
   const leftN = required.length - doneN - skipN;
   const countStep = STEPS.find(s=>s.kind==="count" && s.meal===step.meal);
 
-  let h = `<section class="sec-head"><h2>${step.time} ${esc(step.label)}</h2>
+  let h = `<section class="sec-head"><h2>${esc(step.label)} <span class="num">${spanOf(step)}</span></h2>
     <span class="sub">在庫は ${esc(src.label)} の入力値 ・ ${type==="pre"?"休日前":"平日"}の閾値＋使う見込みで計算</span></section>`;
   if(srcDoc===undefined) h += `<div class="banner">在庫を読み込み中…</div>`;
-  else if(!srcDoc) h += `<div class="banner warn"><b>${esc(md(src.date))} ${src.label.slice(-5)} の在庫が未入力です</b><span>在庫が分からないため必要量を出せません。閾値を目安に仕込むか、先に在庫を入力してください。</span><button class="btn primary" data-act="goto" data-date="${src.date}" data-key="${src.step}">在庫を入力する</button></div>`;
+  else if(!srcDoc) h += `<div class="banner warn"><b>${esc(md(src.date))} の${esc(stepInfo(src.step).label)}が未入力です</b><span>在庫が分からないため必要量を出せません。閾値を目安に仕込むか、先に在庫を入力してください。</span><button class="btn primary" data-act="goto" data-date="${src.date}" data-key="${src.step}">在庫を入力する</button></div>`;
   h += `<div class="summary">
     <span class="pill lv-high">高 ${cnt("high")}</span><span class="pill lv-mid">中 ${cnt("mid")}</span><span class="pill lv-low">低 ${cnt("low")}</span>
     ${cnt("unk")?`<span class="pill lv-unk">在庫不明 ${cnt("unk")}</span>`:""}<span class="pill lv-ok">足りている ${ok.length}</span>
     <span class="pill lv-done">仕込んだ ${doneN}</span>${skipN?`<span class="pill lv-skip">できなかった ${skipN}</span>`:""}
     ${required.length?(leftN?`<span class="pill lv-left">未入力 ${leftN}</span>`:`<span class="pill lv-done">入力完了</span>`):""}</div>`;
   if(required.length && leftN)
-    h += `<p class="lockhint">すべての食材を「仕込んだ」か「できなかった」にすると、${countStep.time} の在庫入力に進めます。</p>`;
+    h += `<p class="lockhint">すべての食材を「仕込んだ」か「できなかった」にすると、${esc(countStep.label)}に進めます。</p>`;
   else if(required.length)
-    h += `<div class="banner okb"><b>仕込みの入力が終わりました</b><span>${countStep.time} の在庫入力に進めます。</span><button class="btn" data-act="step" data-key="${countStep.key}">${countStep.time} 在庫入力へ</button></div>`;
+    h += `<div class="banner okb"><b>仕込みの入力が終わりました</b><span>${esc(countStep.label)}（${spanOf(countStep)}）に進めます。</span><button class="btn" data-act="step" data-key="${countStep.key}">${esc(countStep.label)}へ</button></div>`;
   if(active.length){
     h += `<div class="list">` + active.map(r=>prepRow(r, done, qtyDraft, pPath)).join("") + `</div>`;
   } else if(srcDoc){
@@ -630,18 +632,18 @@ function renderCount(step, type){
   const groups = {};
   items.forEach(it=>{ const c=it.cat||"その他"; (groups[c]=groups[c]||[]).push(it); });
   const missing = items.filter(it=>vals(it)==="").length;
-  const next = step.meal==="lunch" ? "本日 17:00 のディナー仕込み" : "翌日 10:00 のランチ仕込み";
-  let h = `<section class="sec-head"><h2>${step.time} ${esc(step.label)}</h2>
+  const next = step.meal==="lunch" ? "本日のディナー仕込み（16:30〜）" : "翌日のランチ仕込み（10:00〜）";
+  let h = `<section class="sec-head"><h2>${esc(step.label)} <span class="num">${spanOf(step)}</span></h2>
     <span class="sub">いま残っている量を入力 ・ この値が${next}の在庫になります</span></section>`;
   const lock = countLock(step.meal);
   if(lock && lock.loading) return h + `<div class="banner">仕込みの記録を読み込み中…</div>`;
   if(lock){
     const ps = STEPS.find(s=>s.kind==="prep" && s.meal===step.meal);
     return h + `<div class="locked">
-      <b>先に ${ps.time} ${esc(ps.label)} の入力を済ませてください</b>
+      <b>先に${esc(ps.label)}の入力を済ませてください</b>
       <p>仕込みが必要な食材が、まだ ${lock.pending.length} 件「仕込んだ」か「できなかった」になっていません。全部入力すると、在庫を入力できます。</p>
       <ul>${lock.pending.slice(0,8).map(it=>`<li>${esc(it.name||"(名前なし)")}</li>`).join("")}${lock.pending.length>8?`<li>ほか ${lock.pending.length-8} 件</li>`:""}</ul>
-      <button class="btn primary" data-act="step" data-key="${ps.key}">${ps.time} ${esc(ps.label)} へ</button>
+      <button class="btn primary" data-act="step" data-key="${ps.key}">${esc(ps.label)}へ</button>
     </div>`;
   }
   if(saved && saved.savedAt) h += `<div class="banner"><span>保存済み：${esc(new Date(saved.savedAt).toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"}))}。直して「保存」すると上書きします。</span></div>`;
