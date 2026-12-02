@@ -14,7 +14,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "9（使う見込み）";
+const APP_VERSION = "10（店舗・ユーザ管理）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo",
   useLunchWd:"use_lunch_weekday", useLunchPre:"use_lunch_pre", useDinnerWd:"use_dinner_weekday", useDinnerPre:"use_dinner_pre"};
 const USE_KEYS = [
@@ -146,10 +146,14 @@ function rowToItem(r){
           useLunchWd:r.use_lunch_weekday, useLunchPre:r.use_lunch_pre, useDinnerWd:r.use_dinner_weekday, useDinnerPre:r.use_dinner_pre};
 }
 async function loadMemberships(){
-  const {data, error} = await sb.from("members").select("role, store_id, stores(id, name)");
+  const {data, error} = await sb.from("members").select("role, store_id, stores(id, name)").eq("user_id", session.user.id);
   if(error) throw error;
-  stores = (data||[]).filter(r=>r.stores).map(r=>({id:r.store_id, name:r.stores.name, role:r.role}))
-    .sort((a,b)=>a.name.localeCompare(b.name, "ja"));
+  const list = (data||[]).filter(r=>r.stores).map(r=>({id:r.store_id, name:r.stores.name, role:r.role}));
+  if(isAdminUser){   // admins can work in every store as a manager
+    const all = await sb.from("stores").select("id, name");
+    if(!all.error) (all.data||[]).forEach(s=>{ const m = list.find(x=>x.id===s.id); if(m) m.role = "manager"; else list.push({id:s.id, name:s.name, role:"manager"}); });
+  }
+  stores = list.sort((a,b)=>a.name.localeCompare(b.name, "ja"));
 }
 async function loadItems(){
   const {data, error} = await sb.from("items").select("*").eq("store_id", sid()).order("sort", {ascending:true});
@@ -201,8 +205,9 @@ function refreshAll(){ refreshSoon("items"); refreshSoon("settings"); refreshSoo
 
 async function startData(){
   membershipLoaded = false; itemsLoaded = false; store = null; render();
-  await guarded(loadMemberships);
+  await guarded(async()=>{ await checkAdmin(); await loadMemberships(); });
   membershipLoaded = true;
+  if(view.tab==="admin") loadAdmin();
   const saved = lsGet("shikomi:store");
   const pick = stores.find(s=>s.id===saved) || (stores.length===1 ? stores[0] : null);
   if(pick) await openStore(pick); else render();
@@ -213,7 +218,7 @@ async function openStore(s){
   store = s; lsSet("shikomi:store", s.id);
   items = []; itemsLoaded = false; settings = Object.assign({}, DEFAULT_SETTINGS);
   Object.keys(docs).forEach(k=>delete docs[k]);
-  if(!isManager()) view.tab = "today";
+  if(!isManager() || view.tab==="admin") view.tab = "today";
   view.step = null; acctOpen = false; logRows = null; usageRows = null;
   render();
   await guarded(()=>Promise.all([loadItems(), loadSettings(), loadDay()]));
@@ -232,6 +237,8 @@ async function openStore(s){
 function stopData(){
   if(channel && sb) sb.removeChannel(channel);
   channel = null; items = []; itemsLoaded = false; stores = []; store = null; membershipLoaded = false; acctOpen = false;
+  isAdminUser = false; adm = {stores:null, members:[], users:[], loading:false, err:""}; admArm = null; admCreated = null;
+  if(view.tab==="admin") view.tab = "today";
   Object.keys(docs).forEach(k=>delete docs[k]);
 }
 
@@ -334,10 +341,16 @@ function render(){
   if(!session){ main.innerHTML = renderLogin(); return; }
   const warn = connWarn ? `<div class="banner warn"><b>データを読み込めませんでした</b><span>Wi-Fiを確認してください。</span><button class="btn" data-act="reload">もう一度読み込む</button></div>` : "";
   if(!membershipLoaded){ main.innerHTML = warn + `<div class="empty-state"><b>読み込み中…</b>店舗の情報を確認しています。</div>`; return; }
+  document.getElementById("tab-admin").hidden = !isAdminUser;
+  if(view.tab==="admin" && isAdminUser){
+    tabs.hidden = false;
+    document.querySelectorAll(".tabs button").forEach(b=>b.setAttribute("aria-selected", String(b.dataset.tab==="admin")));
+    main.innerHTML = warn + renderAdmin(); return;
+  }
   if(!stores.length){ main.innerHTML = warn + renderNoStore(); return; }
   if(!store){ main.innerHTML = warn + renderStorePicker(); return; }
   if(!isManager()) view.tab = "today";
-  tabs.hidden = !isManager();          // staff see only today's prep
+  tabs.hidden = !isManager() && !isAdminUser;   // staff see only today's prep
   document.querySelectorAll(".tabs button").forEach(b=>b.setAttribute("aria-selected", String(b.dataset.tab===view.tab)));
   let h = warn;
   if(!itemsLoaded){ main.innerHTML = h + `<div class="empty-state"><b>読み込み中…</b>仕込み食材と在庫を読み込んでいます。</div>`; return; }
@@ -357,14 +370,16 @@ function renderAccount(){
   btn.setAttribute("aria-expanded", String(acctOpen));
   menu.hidden = !acctOpen;
   if(!acctOpen) return;
-  menu.innerHTML = `<div class="am-who">${esc(session.user ? session.user.email : "")}</div>
+  menu.innerHTML = `<div class="am-who">${esc(session.user ? session.user.email : "")}${isAdminUser?`<span class="role role-admin">管理者</span>`:""}</div>
+    ${isAdminUser?`<button class="am-item" data-act="tab" data-tab="admin">店舗・ユーザ管理</button>`:""}
     ${stores.length>1 ? `<div class="am-sec">店舗を切り替える</div>${stores.map(s=>`<button class="am-item ${store&&s.id===store.id?"cur":""}" data-act="pickStore" data-id="${esc(s.id)}">${esc(s.name)}<span class="role role-${s.role}">${ROLE_LABEL[s.role]||""}</span></button>`).join("")}` : ""}
     <button class="am-item am-logout ${pendingLogout?"arm":""}" data-act="logout">${pendingLogout?"本当にログアウトする":"ログアウト"}</button>
     <div class="am-ver">バージョン ${esc(APP_VERSION)}</div>`;
 }
 function renderNoStore(){
   return `<div class="gate"><h2>店舗が登録されていません</h2>
-    <p class="help">このアカウント（${esc(session.user ? session.user.email : "")}）は、まだどの店舗にも登録されていません。管理者に、店舗への登録を依頼してください。</p>
+    <p class="help">このアカウント（${esc(session.user ? session.user.email : "")}）は、まだどの店舗にも登録されていません。${isAdminUser?"「店舗・ユーザ管理」で店舗を追加してください。":"管理者に、店舗への登録を依頼してください。"}</p>
+    ${isAdminUser?`<div><button class="btn primary" data-act="tab" data-tab="admin">店舗・ユーザ管理を開く</button></div>`:""}
     <div><button class="btn" data-act="logout">${pendingLogout?"本当にログアウトする":"ログアウト"}</button></div></div>`;
 }
 function renderStorePicker(){
@@ -592,6 +607,192 @@ function renderItems(){
   return h;
 }
 
+/* ---------- 店舗・ユーザ管理 (admins only) ---------- */
+let isAdminUser = false;
+let adm = {stores:null, members:[], users:[], loading:false, err:""};
+let admArm = null;          // "store:<id>" | "pw:<uid>" | "del:<uid>" : a destructive or extra step waiting for its second tap
+let admCreated = null;      // {email, password} of the account just created, shown once so it can be passed on
+const ADM_ACTS = new Set(["aReload","aStoreDel","aStoreDelGo","aCancel","aHideCreated","aAdmin","aPwArm","aUserDel"]);
+async function checkAdmin(){
+  const {data, error} = await sb.rpc("is_admin");
+  isAdminUser = !error && data === true;
+}
+async function loadAdmin(){
+  if(!ready() || !isAdminUser) return;
+  adm.loading = true; adm.err = ""; render();
+  const [s, m, u] = await Promise.all([
+    sb.from("stores").select("id, name"),
+    sb.from("members").select("user_id, store_id, role"),
+    sb.rpc("admin_list_users")
+  ]);
+  adm.loading = false;
+  const err = s.error || m.error || u.error;
+  if(err){ adm.err = err.message || "読み込めませんでした"; if(!adm.stores) adm.stores = []; }
+  else {
+    adm.stores = (s.data||[]).slice().sort((a,b)=>a.name.localeCompare(b.name, "ja"));
+    adm.members = m.data||[];
+    adm.users = u.data||[];
+  }
+  queueRender(true);
+}
+// own store list (account menu, picker) after a store was added, renamed or removed
+async function refreshMyStores(){
+  try{ await loadMemberships(); }catch(e){ return; }
+  if(store){
+    const n = stores.find(x=>x.id===store.id);
+    if(!n){ if(channel && sb) sb.removeChannel(channel); channel=null; store=null; itemsLoaded=false; }
+    else { store.name = n.name; store.role = n.role; }
+  }
+  queueRender(true);
+}
+function admErr(e){
+  const c = e && e.code;
+  if(c==="23505") return "同じ名前の店舗がすでにあります";
+  if(c==="42501") return "管理者の権限がありません";
+  return "できませんでした（"+(e && e.message ? e.message : "通信エラー")+"）";
+}
+async function admDo(fn, okMsg){
+  if(!ready() || !isAdminUser) return;
+  try{
+    const r = await fn();
+    if(r && r.error) throw r.error;
+    if(r && r.data && r.data.warning) toast(r.data.warning); else if(okMsg) toast(okMsg);
+  }catch(e){ toast(admErr(e)); }
+  admArm = null;
+  await Promise.all([loadAdmin(), refreshMyStores()]);
+}
+// user creation, password reset and deletion need the admin-users Edge Function (it holds the secret key)
+async function adminFn(body){
+  const {data, error} = await sb.functions.invoke("admin-users", {body});
+  if(error){
+    let msg = error.message || "";
+    try{ const j = await error.context.json(); if(j && j.error) msg = j.error; }catch(e){}
+    if(/Failed to send|fetch|not found|404/i.test(msg) && !/[ぁ-ん]/.test(msg)) msg = "Edge Function（admin-users）に接続できません。README の手順で公開してください";
+    throw new Error(msg);
+  }
+  if(data && data.error) throw new Error(data.error);
+  return {data};
+}
+function fmtDT(s){ const d = new Date(s); return isNaN(d) ? "" : (d.getMonth()+1)+"/"+d.getDate()+" "+String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0"); }
+
+function renderAdmin(){
+  let h = `<section class="sec-head"><h2>店舗・ユーザ管理</h2><span class="sub">管理者だけが見られる画面です</span></section>`;
+  if(adm.stores===null) return h + `<div class="banner">読み込み中…</div>`;
+  if(adm.err) h += `<div class="banner warn"><b>読み込めませんでした</b><span>${esc(adm.err)}</span><button class="btn" data-act="aReload">もう一度読み込む</button></div>`;
+  const me = session && session.user ? session.user.id : null;
+  const nOf = id=>adm.members.filter(m=>m.store_id===id).length;
+
+  h += `<h3 class="adm-h">店舗 <small>${adm.stores.length}</small></h3><div class="mcards">`;
+  adm.stores.forEach(s=>{
+    const id = esc(s.id), arm = admArm==="store:"+s.id;
+    h += `<div class="mcard"><div class="mc-row">
+      <label class="mf mf-name" for="as-${id}"><span>店舗名</span><input id="as-${id}" data-act="aStoreName" data-id="${id}" value="${esc(s.name)}" autocomplete="off"></label>
+      <span class="adm-n num">${nOf(s.id)}人</span>
+      <button class="del ${arm?"arm":""}" data-act="aStoreDel" data-id="${id}" aria-label="${esc(s.name)}を削除">${arm?"削除の確認中":"✕"}</button></div>
+      ${arm?`<div class="adm-danger"><p><b>${esc(s.name)}</b> を削除すると、この店舗の仕込み食材・在庫・仕込み記録もすべて消え、元に戻せません。続けるには店舗名を入力してください。</p>
+        <div class="adm-line"><input id="as-confirm" placeholder="${esc(s.name)}" autocomplete="off"><button class="btn danger" data-act="aStoreDelGo" data-id="${id}">完全に削除する</button><button class="btn" data-act="aCancel">やめる</button></div></div>`:""}
+    </div>`;
+  });
+  h += `</div><form class="adm-line adm-add" id="aNewStore"><input id="as-new" placeholder="新しい店舗名（例：3号店）" required autocomplete="off"><button class="btn primary" type="submit">＋ 店舗を追加</button></form>`;
+
+  h += `<h3 class="adm-h">ユーザ <small>${adm.users.length}</small></h3>`;
+  if(admCreated) h += `<div class="banner okb"><b>${esc(admCreated.email)} を作成しました</b><span>パスワード：<b class="num">${esc(admCreated.password)}</b>　この表示は閉じると二度と出ません。本人に伝えてから閉じてください。</span><button class="btn" data-act="aHideCreated">伝えたので閉じる</button></div>`;
+  h += `<form class="mcard adm-new" id="aNewUser"><b class="adm-ft">ユーザを作成</b><div class="mc-row">
+      <label class="mf mf-email" for="au-email"><span>メールアドレス</span><input id="au-email" type="email" required autocomplete="off" placeholder="staff-3@example.com"></label>
+      <label class="mf mf-pw" for="au-pw"><span>パスワード（8文字以上）</span><input id="au-pw" type="text" minlength="8" required autocomplete="new-password"></label>
+      <label class="mf mf-st" for="au-store"><span>店舗</span><select id="au-store"><option value="">あとで決める</option>${adm.stores.map(s=>`<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")}</select></label>
+      <label class="mf mf-rl" for="au-role"><span>権限</span><select id="au-role"><option value="staff">スタッフ</option><option value="manager">店長</option></select></label>
+      <button class="btn primary" type="submit" id="au-btn">作成</button></div>
+      <p class="adm-note">スタッフ＝今日の仕込みだけ ／ 店長＝仕込み食材マスタ・仕込み記録・曜日と優先度も使える。店舗の iPad 用には、店舗ごとにスタッフのアカウントを 1 つ作るのがおすすめです。</p></form>`;
+  h += `<div class="mcards">`;
+  adm.users.forEach(u=>{
+    const uid = esc(u.uid), isMe = u.uid===me;
+    const roles = adm.stores.map(s=>{
+      const m = adm.members.find(x=>x.user_id===u.uid && x.store_id===s.id), r = m ? m.role : "";
+      return `<label class="mf mf-role"><span>${esc(s.name)}</span><select data-act="aRole" data-uid="${uid}" data-sid="${esc(s.id)}" aria-label="${esc(u.email)} の ${esc(s.name)} での権限">
+        <option value="" ${!r?"selected":""}>—</option><option value="staff" ${r==="staff"?"selected":""}>スタッフ</option><option value="manager" ${r==="manager"?"selected":""}>店長</option></select></label>`;
+    }).join("");
+    h += `<div class="mcard adm-user">
+      <div class="adm-uh"><b>${esc(u.email)}</b>${u.admin?`<span class="role role-admin">管理者</span>`:""}${isMe?`<span class="tag">自分</span>`:""}
+        <span class="adm-last">最終ログイン ${u.last_sign_in?esc(fmtDT(u.last_sign_in)):"なし"}</span></div>
+      <div class="adm-roles">${roles || `<span class="adm-note">店舗がありません</span>`}</div>
+      <div class="adm-acts">
+        <button class="toggle" data-act="aAdmin" data-uid="${uid}" aria-pressed="${!!u.admin}" ${isMe?"disabled title=\"自分の管理者権限は外せません\"":""}><span class="box">${u.admin?"✓":""}</span>管理者</button>
+        <button class="btn" data-act="aPwArm" data-uid="${uid}">パスワード再設定</button>
+        ${isMe?"":`<button class="btn ${admArm==="del:"+u.uid?"danger":""}" data-act="aUserDel" data-uid="${uid}">${admArm==="del:"+u.uid?"本当に削除する":"ユーザを削除"}</button>`}
+      </div>
+      ${admArm==="pw:"+u.uid?`<form class="adm-line" id="aPw" data-uid="${uid}"><input id="ap-pw" type="text" minlength="8" required placeholder="新しいパスワード（8文字以上）" autocomplete="new-password" aria-label="新しいパスワード"><button class="btn primary" type="submit">設定する</button><button class="btn" type="button" data-act="aCancel">やめる</button></form>`:""}
+    </div>`;
+  });
+  h += `</div>`;
+  return h;
+}
+function adminClick(b, act){
+  if(!isAdminUser) return;
+  const uid = b.dataset.uid, id = b.dataset.id;
+  if(act==="aReload") return loadAdmin();
+  if(act==="aCancel"){ admArm = null; render(); return; }
+  if(act==="aHideCreated"){ admCreated = null; render(); return; }
+  if(act==="aStoreDel"){ admArm = admArm==="store:"+id ? null : "store:"+id; render(); const c=document.getElementById("as-confirm"); if(c) c.focus(); return; }
+  if(act==="aStoreDelGo"){
+    const s = adm.stores.find(x=>x.id===id), typed = (document.getElementById("as-confirm")||{}).value || "";
+    if(!s || typed.trim()!==s.name){ toast("店舗名が一致しません"); return; }
+    return admDo(()=>sb.from("stores").delete().eq("id", id), s.name+" を削除しました");
+  }
+  if(act==="aAdmin"){
+    const u = adm.users.find(x=>x.uid===uid); if(!u || u.uid===session.user.id) return;
+    return admDo(()=> u.admin ? sb.from("admins").delete().eq("user_id", uid) : sb.from("admins").insert({user_id:uid}),
+      u.admin ? "管理者から外しました" : "管理者にしました");
+  }
+  if(act==="aPwArm"){ admArm = admArm==="pw:"+uid ? null : "pw:"+uid; render(); const p=document.getElementById("ap-pw"); if(p) p.focus(); return; }
+  if(act==="aUserDel"){
+    if(admArm!=="del:"+uid){ admArm = "del:"+uid; render(); return; }
+    const u = adm.users.find(x=>x.uid===uid);
+    return admDo(()=>adminFn({action:"delete", user_id:uid}), (u?u.email:"ユーザ")+" を削除しました");
+  }
+}
+function adminChange(t){
+  if(!isAdminUser) return;
+  if(t.dataset.act==="aStoreName"){
+    const name = t.value.trim(), s = adm.stores.find(x=>x.id===t.dataset.id);
+    if(!s || name===s.name) return;
+    if(!name){ t.value = s.name; toast("店舗名を入力してください"); return; }
+    return admDo(()=>sb.from("stores").update({name}).eq("id", s.id), "店舗名を変更しました");
+  }
+  if(t.dataset.act==="aRole"){
+    const uid = t.dataset.uid, sidv = t.dataset.sid, r = t.value;
+    return admDo(()=> r ? sb.from("members").upsert({user_id:uid, store_id:sidv, role:r}, {onConflict:"user_id,store_id"})
+                        : sb.from("members").delete().eq("user_id", uid).eq("store_id", sidv), "権限を変更しました");
+  }
+}
+async function adminSubmit(f){
+  if(!isAdminUser) return;
+  if(f.id==="aNewStore"){
+    const name = document.getElementById("as-new").value.trim(); if(!name) return;
+    return admDo(()=>sb.from("stores").insert({name}), name+" を追加しました");
+  }
+  if(f.id==="aNewUser"){
+    const email = document.getElementById("au-email").value.trim(), password = document.getElementById("au-pw").value;
+    const store_id = document.getElementById("au-store").value || null, role = document.getElementById("au-role").value;
+    const btn = document.getElementById("au-btn"); btn.disabled = true; btn.textContent = "作成中…";
+    let ok = false;
+    await admDo(async()=>{ const r = await adminFn({action:"create", email, password, store_id, role}); ok = true; return r; });
+    if(ok) admCreated = {email, password};
+    render();
+    return;
+  }
+  if(f.id==="aPw"){
+    const uid = f.dataset.uid, password = document.getElementById("ap-pw").value;
+    const u = adm.users.find(x=>x.uid===uid);
+    return admDo(()=>adminFn({action:"password", user_id:uid, password}), (u?u.email:"")+" のパスワードを変更しました");
+  }
+}
+document.addEventListener("submit", e=>{
+  if(!["aNewStore","aNewUser","aPw"].includes(e.target.id)) return;
+  e.preventDefault();
+  adminSubmit(e.target);
+});
+
 /* ---------- actual usage per service, from the records (managers, master screen) ---------- */
 // usage of one service = stock before it + amount prepped for it − stock after it
 let usageRows = null;
@@ -746,8 +947,12 @@ document.addEventListener("click", e=>{
   const b = e.target.closest("[data-act],[data-tab]");
   if(!b || b.closest("#login")) return;
   const act = b.dataset.act;
+  if(ADM_ACTS.has(act)) return adminClick(b, act);
   if(b.closest(".tabs") || act==="tab"){
-    view.tab = isManager() ? b.dataset.tab : "today"; pendingDelete=null; pendingLogout=false; render(); window.scrollTo(0,0);
+    const t = b.dataset.tab;
+    view.tab = t==="admin" ? (isAdminUser ? "admin" : "today") : (isManager() ? t : "today");
+    pendingDelete=null; pendingLogout=false; acctOpen=false; admArm=null; render(); window.scrollTo(0,0);
+    if(view.tab==="admin") loadAdmin();
     if(view.tab==="log") loadLog();
     if(view.tab==="items") loadUsage();
     return;
@@ -820,6 +1025,7 @@ document.addEventListener("input", e=>{
 });
 document.addEventListener("change", e=>{
   const t = e.target;
+  if(t.dataset.act==="aStoreName" || t.dataset.act==="aRole") return adminChange(t);
   if((t.dataset.act==="edit" || t.dataset.act==="rule") && !isManager()) return;
   if(t.dataset.act==="edit") return editItem(t.dataset.id, t.dataset.k, t.value);
   if(t.dataset.act==="rule"){ const v=num(t.value); if(v!=null&&v>=0) saveSettings({[t.dataset.k]:v}); return; }

@@ -311,3 +311,26 @@ table.ed textarea{width:100%;min-height:44px;border:1px solid var(--line);border
   .locked ul{columns:1}
 }
 .pstep .u{min-width:2.5em;max-width:5.5em;font-size:.85rem;line-height:1.2;overflow-wrap:anywhere}
+
+/* 店舗・ユーザ管理 */
+.tabs button[hidden]{display:none}
+.role-admin{background:var(--ink);color:var(--surface)}
+.adm-h{margin:18px 0 8px;font-size:1.05rem}
+.adm-h small{color:var(--muted);font-weight:400;margin-left:4px}
+.adm-n{color:var(--muted);font-size:.9rem;align-self:center;white-space:nowrap}
+.adm-line{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.adm-line input{flex:1 1 14em;min-width:0;height:42px;border:1px solid var(--line);border-radius:7px;background:var(--bg);padding:0 10px;font:inherit}
+.adm-danger{border-top:1px solid var(--line);padding-top:8px}
+.adm-danger p{margin:0;font-size:.9rem}
+.btn.danger{background:var(--hi);border-color:var(--hi);color:var(--surface);font-weight:700}
+.adm-new{margin-bottom:8px}
+.adm-ft{font-size:.95rem}
+.mf-email{flex:2 1 14em}.mf-pw{flex:1 1 11em}.mf-st{flex:1 1 8em}.mf-rl{flex:0 1 7em}
+.adm-note{margin:0;font-size:.8rem;color:var(--muted)}
+.adm-uh{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+.adm-uh>b{word-break:break-all}
+.adm-last{margin-left:auto;font-size:.8rem;color:var(--muted)}
+.adm-roles{display:flex;flex-wrap:wrap;gap:6px 8px}
+.mf-role{flex:0 1 9em}
+.adm-acts{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.am-who .role{margin-left:6px}

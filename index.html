@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=BIZ+UDPGothic:wght@400;700&family=Zen+Kaku+Gothic+New:wght@500;700&display=swap">
-<link rel="stylesheet" href="app.css?v=9">
+<link rel="stylesheet" href="app.css?v=10">
 </head>
 <body>
 <header class="top">
@@ -28,6 +28,7 @@
       <button id="tab-items" role="tab" data-tab="items" aria-selected="false">仕込み食材マスタ</button>
       <button id="tab-log" role="tab" data-tab="log" aria-selected="false">仕込み記録</button>
       <button id="tab-rules" role="tab" data-tab="rules" aria-selected="false">曜日・優先度</button>
+      <button id="tab-admin" role="tab" data-tab="admin" aria-selected="false" hidden>店舗・ユーザ管理</button>
     </nav>
     <button class="acct" id="acct" aria-haspopup="true" aria-expanded="false" hidden></button>
     <div class="acctmenu" id="acctmenu" hidden></div>
@@ -41,8 +42,8 @@
 <div class="offline" id="offline" hidden>オフラインです。入力内容は通信が戻ってから保存してください。</div>
 <div class="toast" id="toast" hidden></div>
 
-<script src="config.js?v=9"></script>
+<script src="config.js?v=10"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/dist/umd/supabase.js"></script>
-<script src="app.js?v=9"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>
