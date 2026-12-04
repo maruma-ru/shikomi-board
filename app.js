@@ -15,7 +15,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "14（時間帯の表示）";
+const APP_VERSION = "15（店長コメントを複数）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo",
   useLunchWd:"use_lunch_weekday", useLunchPre:"use_lunch_pre", useDinnerWd:"use_dinner_weekday", useDinnerPre:"use_dinner_pre"};
 const USE_KEYS = [
@@ -49,9 +49,9 @@ let stores = [];            // stores this account belongs to: [{id, name, role}
 let store = null;           // the store being worked on
 let membershipLoaded = false;
 let acctOpen = false;
-let noticeEdit = false;      // manager is writing the 店長コメント
+let noticeEdit = false;      // id of the 店長コメント being written ("new" for a new one), or false
 let noticeDraft = null;      // {text, img, span, from, until, err, busy} while editing
-let noticeZoom = false;      // the notice image is shown full screen
+let noticeZoom = false;      // id of the notice whose image is shown full screen, or false
 const ROLE_LABEL = {staff:"スタッフ", manager:"店長"};
 function isManager(){ return !!(store && store.role==="manager"); }
 function sid(){ return store ? store.id : null; }
@@ -270,7 +270,7 @@ function saveSettings(patch){
   queueRender(true);
   if(!ready() || !isManager()) return;
   const body = {preWeekdays:settings.preWeekdays, holidayEve:settings.holidayEve!==false, overrides:settings.overrides,
-                hiScore:settings.hiScore, midScore:settings.midScore, emptyRatio:settings.emptyRatio, notice:settings.notice||null};
+                hiScore:settings.hiScore, midScore:settings.midScore, emptyRatio:settings.emptyRatio, notices:noticeList()};
   write("settings", ()=>sb.from("settings").upsert({store_id:sid(), id:"main", data:body, updated_at:new Date().toISOString()}, {onConflict:"store_id,id"})).catch(()=>{});
 }
 
@@ -449,8 +449,10 @@ function renderToday(){
   return h + (step.kind==="prep" ? renderPrep(step, dt.type) : renderCount(step, dt.type));
 }
 
-/* ---------- 店長コメント (one notice per store, shown at the top for everyone) ---------- */
-// settings.notice = {text, img (data:image URL or ""), from ("YYYY-MM-DD" or null), until (same or null), at}
+/* ---------- 店長コメント (up to NOTICE_MAX notices per store, shown at the top for everyone) ---------- */
+// settings.notices = [{id, text, img (data:image URL or ""), from ("YYYY-MM-DD" or null), until (same or null), at}], newest first
+// (v11–v14 kept a single settings.notice; it is read as a one-item list until the next save)
+const NOTICE_MAX = 5;
 function noticeState(n){
   if(!n || (!n.text && !n.img)) return null;
   const t = ymd(new Date());
@@ -458,7 +460,10 @@ function noticeState(n){
   if(n.from && t < n.from) return "future";
   return "active";
 }
-function activeNotice(){ const n = settings.notice; return noticeState(n)==="active" ? n : null; }
+function noticeList(){
+  const raw = Array.isArray(settings.notices) ? settings.notices : settings.notice ? [Object.assign({id:"n0"}, settings.notice)] : [];
+  return raw.filter(n=>n && typeof n==="object" && typeof n.id==="string" && noticeState(n));
+}
 function safeImg(u){ return typeof u==="string" && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(u) ? u : ""; }
 const NOTICE_SPANS = [["today","今日だけ"],["tomorrow","明日まで"],["range","日付を指定"],["none","消すまで"]];
 function noticeSpanOf(n){
@@ -474,12 +479,10 @@ function noticeSpanLabel(n){
   if(n.from && n.from>t) return md(n.from)+"〜"+md(n.until);
   return n.until===t ? "今日だけ" : md(n.until)+"まで";
 }
-function renderNotice(){
-  const n = settings.notice, st = noticeState(n), mgr = isManager();
-  if(mgr && noticeEdit && noticeDraft){
-    const d = noticeDraft, img = safeImg(d.img);
-    return `<form class="notice-ed" id="noticeForm">
-      <label class="ne-h" for="notice-text">店長コメント<small>この店舗の全員の画面のいちばん上に出ます</small></label>
+function noticeForm(n){
+  const d = noticeDraft, img = safeImg(d.img);
+  return `<form class="notice-ed" id="noticeForm">
+      <label class="ne-h" for="notice-text">${n ? "店長コメントを直す" : "店長コメントを追加"}<small>この店舗の全員の画面のいちばん上に出ます</small></label>
       <textarea id="notice-text" data-act="noticeText" rows="2" maxlength="300" placeholder="例：LINE クーポン実施中です！ 味玉が多めに出そうです">${esc(d.text)}</textarea>
       <div class="ne-row ne-img">
         ${img ? `<img src="${img}" alt="添付した画像">` : ""}
@@ -490,23 +493,37 @@ function renderNotice(){
       <div class="ne-row"><span class="ne-l">表示する期間</span>${NOTICE_SPANS.map(([k,l])=>`<button type="button" class="nchip" data-act="noticeSpan" data-k="${k}" aria-pressed="${d.span===k}">${l}</button>`).join("")}</div>
       ${d.span==="range" ? `<div class="ne-row"><label class="ne-date" for="notice-from">開始<input id="notice-from" type="date" data-act="noticeFrom" value="${esc(d.from)}"></label><span>〜</span><label class="ne-date" for="notice-until">終了<input id="notice-until" type="date" data-act="noticeUntil" value="${esc(d.until)}"></label></div>` : ""}
       ${d.err ? `<p class="err">${esc(d.err)}</p>` : ""}
-      <div class="ne-row"><button type="submit" class="btn primary" ${d.busy?"disabled":""}>表示する</button><button type="button" class="btn" data-act="noticeCancel">やめる</button>${n?`<button type="button" class="btn ne-clear" data-act="noticeClear">コメントを消す</button>`:""}</div>
+      <div class="ne-row"><button type="submit" class="btn primary" ${d.busy?"disabled":""}>表示する</button><button type="button" class="btn" data-act="noticeCancel">やめる</button>${n?`<button type="button" class="btn ne-clear" data-act="noticeClear">このコメントを消す</button>`:""}</div>
     </form>`;
-  }
-  if(st==="active"){
-    const span = noticeSpanLabel(n), img = safeImg(n.img);
-    return `<section class="notice ${img?"has-img":""}" aria-label="店長コメント">
+}
+function noticeCard(n, mgr){
+  const span = noticeSpanLabel(n), img = safeImg(n.img);
+  return `<section class="notice ${img?"has-img":""}" aria-label="店長コメント">
       <span class="nt-l">店長から</span>
       <p class="nt-t">${esc(n.text||"")}</p>
-      <span class="nt-side">${span?`<span class="nt-m">${esc(span)}</span>`:""}${mgr?`<button class="btn nt-e" data-act="noticeEdit">編集</button>`:""}</span>
-      ${img ? `<button class="nt-img" data-act="zoomNotice" aria-label="画像を大きく表示"><img src="${img}" alt="店長コメントの画像"><span>タップで大きく表示</span></button>` : ""}
-    </section>${noticeZoom && img ? `<div class="lightbox" data-act="zoomClose" role="dialog" aria-label="画像を拡大表示"><img src="${img}" alt="店長コメントの画像"><span>タップで閉じる</span></div>` : ""}`;
-  }
-  if(mgr && st==="future")
-    return `<div class="notice-plan"><span><b>予約中の店長コメント</b>${esc(md(n.from))}から表示されます：${esc((n.text||"画像のみ").slice(0,40))}</span><button class="btn" data-act="noticeEdit">編集</button></div>`;
-  return mgr ? `<button class="notice-add" data-act="noticeEdit">＋ 店長コメントを書く<small>クーポンや今日の注意など。画像もつけられます。全員の画面の上に目立つように出ます</small></button>` : "";
+      <span class="nt-side">${span?`<span class="nt-m">${esc(span)}</span>`:""}${mgr?`<button class="btn nt-e" data-act="noticeEdit" data-id="${esc(n.id)}">編集</button>`:""}</span>
+      ${img ? `<button class="nt-img" data-act="zoomNotice" data-id="${esc(n.id)}" aria-label="画像を大きく表示"><img src="${img}" alt="店長コメントの画像"><span>タップで大きく表示</span></button>` : ""}
+    </section>`;
 }
-// shrink a photo so it fits comfortably in the settings row (long edge 1400px, about 300KB or less)
+function renderNotice(){
+  const mgr = isManager(), list = noticeList(), editing = mgr && noticeEdit && noticeDraft ? noticeEdit : null;
+  const active = list.filter(n=>noticeState(n)==="active");
+  const future = mgr ? list.filter(n=>noticeState(n)==="future") : [];
+  let h = editing==="new" ? noticeForm(null) : "";
+  for(const n of active) h += editing===n.id ? noticeForm(n) : noticeCard(n, mgr);
+  for(const n of future) h += editing===n.id ? noticeForm(n)
+    : `<div class="notice-plan"><span><b>予約中の店長コメント</b>${esc(md(n.from))}から表示されます：${esc((n.text||"画像のみ").slice(0,40))}</span><button class="btn" data-act="noticeEdit" data-id="${esc(n.id)}">編集</button></div>`;
+  if(mgr && editing!=="new"){
+    const live = active.length + future.length;
+    if(!live) h += `<button class="notice-add" data-act="noticeEdit" data-id="new">＋ 店長コメントを書く<small>クーポンや今日の注意など。画像もつけられます。全員の画面の上に目立つように出ます</small></button>`;
+    else if(live < NOTICE_MAX) h += `<button class="notice-add mini" data-act="noticeEdit" data-id="new">＋ 店長コメントを追加<small>あと ${NOTICE_MAX-live} 件まで</small></button>`;
+    else h += `<p class="notice-max">店長コメントは ${NOTICE_MAX} 件までです。追加するときは、どれかを消してください。</p>`;
+  }
+  const z = noticeZoom ? active.find(n=>n.id===noticeZoom) : null, zi = z ? safeImg(z.img) : "";
+  if(zi) h += `<div class="lightbox" data-act="zoomClose" role="dialog" aria-label="画像を拡大表示"><img src="${zi}" alt="店長コメントの画像"><span>タップで閉じる</span></div>`;
+  return h ? `<div class="notices">${h}</div>` : "";
+}
+// shrink a photo so several fit comfortably in the settings row (long edge 1400px, about 220KB or less)
 function readNoticeImage(file){
   return new Promise((resolve, reject)=>{
     const url = URL.createObjectURL(file), im = new Image();
@@ -517,17 +534,21 @@ function readNoticeImage(file){
       c.width = Math.round(im.naturalWidth*scale); c.height = Math.round(im.naturalHeight*scale);
       const g = c.getContext("2d"); g.fillStyle="#fff"; g.fillRect(0,0,c.width,c.height); g.drawImage(im,0,0,c.width,c.height);
       let q = 0.85, out = c.toDataURL("image/jpeg", q);
-      while(out.length > 420000 && q > 0.45){ q -= 0.1; out = c.toDataURL("image/jpeg", q); }
+      while(out.length > 300000 && q > 0.45){ q -= 0.1; out = c.toDataURL("image/jpeg", q); }
       resolve(out);
     };
     im.onerror = ()=>{ URL.revokeObjectURL(url); reject(new Error("画像を読み込めませんでした（JPEG・PNG・WebP の画像を選んでください）")); };
     im.src = url;
   });
 }
+function saveNoticeList(list){ saveSettings({notices:list, notice:null}); }
 function saveNotice(){
   if(!isManager() || !noticeDraft || noticeDraft.busy) return;
-  const d = noticeDraft, text = d.text.trim(), img = safeImg(d.img);
-  if(!text && !img){ clearNotice(); return; }
+  const d = noticeDraft, text = d.text.trim(), img = safeImg(d.img), isNew = noticeEdit==="new";
+  if(!text && !img){
+    if(isNew){ d.err = "文章か画像を入れてください"; render(); return; }
+    clearNotice(); return;
+  }
   const today = ymd(new Date());
   let from = null, until = null;
   if(d.span==="today") until = today;
@@ -538,13 +559,21 @@ function saveNotice(){
     if(d.until < today){ d.err = "終了日が過ぎています"; render(); return; }
     from = d.from; until = d.until;
   }
+  let list = noticeList().filter(n=>noticeState(n)!=="expired");
+  const rec = {id: isNew ? Date.now().toString(36)+Math.random().toString(36).slice(2,6) : noticeEdit, text, img, from, until, at:new Date().toISOString()};
+  if(!isNew && list.some(n=>n.id===rec.id)) list = list.map(n=>n.id===rec.id ? rec : n);
+  else {
+    if(list.length >= NOTICE_MAX){ d.err = `店長コメントは ${NOTICE_MAX} 件までです。どれかを消してから追加してください`; render(); return; }
+    list = [rec].concat(list);
+  }
   noticeEdit = false; noticeDraft = null;
-  saveSettings({notice:{text, img, from, until, at:new Date().toISOString()}});
+  saveNoticeList(list);
   toast(from && from > today ? md(from)+"から表示します" : "店長コメントを表示しました");
 }
 function clearNotice(){
+  const id = noticeEdit;
   noticeEdit = false; noticeDraft = null;
-  saveSettings({notice:null});
+  saveNoticeList(noticeList().filter(n=>n.id!==id && noticeState(n)!=="expired"));
   toast("店長コメントを消しました");
 }
 
@@ -1063,13 +1092,13 @@ document.addEventListener("click", e=>{
     if(view.tab==="items") loadUsage();
     return;
   }
-  if(act==="zoomNotice"){ noticeZoom=true; render(); return; }
+  if(act==="zoomNotice"){ noticeZoom=b.dataset.id||false; render(); return; }
   if(act==="zoomClose"){ noticeZoom=false; render(); return; }
   if(act && act.startsWith("notice")){
     if(!isManager()) return;
     if(act==="noticeEdit"){
-      const n = noticeState(settings.notice)==="expired" ? null : settings.notice, td = ymd(new Date());
-      noticeEdit = true;
+      const id = b.dataset.id || "new", n = id==="new" ? null : noticeList().find(x=>x.id===id) || null, td = ymd(new Date());
+      noticeEdit = n ? id : "new";
       noticeDraft = {text: n ? (n.text||"") : "", img: n ? safeImg(n.img) : "", span: noticeSpanOf(n),
                      from: n && n.from ? n.from : td, until: n && n.until ? n.until : addDays(td,3), err:"", busy:false};
       render(); const t=document.getElementById("notice-text"); if(t){ t.focus(); t.setSelectionRange(t.value.length,t.value.length); }
