@@ -15,7 +15,7 @@ const LV = {
   unk:{t:"?",s:"在庫不明",rank:3}, ok:{t:"足",s:"足りている",rank:4}
 };
 const DEFAULT_SETTINGS = {preWeekdays:[5,6], holidayEve:true, overrides:{}, hiScore:2.5, midScore:1.0, emptyRatio:0.25};
-const APP_VERSION = "15（店長コメントを複数）";
+const APP_VERSION = "16（全部入力するまで次に進めない）";
 const ITEM_COLS = {name:"name", cat:"cat", unit:"unit", weight:"weight", thWeekday:"th_weekday", thPre:"th_pre", batch:"batch", step:"step", memo:"memo",
   useLunchWd:"use_lunch_weekday", useLunchPre:"use_lunch_pre", useDinnerWd:"use_dinner_weekday", useDinnerPre:"use_dinner_pre"};
 const USE_KEYS = [
@@ -279,7 +279,7 @@ function autoStep(){
   const now = new Date(), m = now.getHours()*60+now.getMinutes();
   let i = m < 14*60+30 ? 0 : m < 16*60+30 ? 1 : m < 21*60 ? 2 : 3;
   const s = STEPS[i];
-  if(s.kind==="count" && docs[countPath(view.date,s.meal)] && i<3) i++;
+  if(s.kind==="count" && countComplete(docs[countPath(view.date,s.meal)]) && i<3) i++;
   return STEPS[i].key;
 }
 function stepInfo(key){ return STEPS.find(s=>s.key===key) || STEPS[0]; }
@@ -292,12 +292,17 @@ function stockSource(step){
 // a prep entry is "done" (仕込んだ) or "skipped" (仕込めなかった); entries saved before v7 have no status and count as done
 function entryStatus(e){ return e ? (e.status==="skipped" ? "skipped" : "done") : null; }
 const SKIP_REASONS = ["材料がない", "時間が足りない", "機材が使えない", "その他"];
+// a stock count is finished only when every item has a number (0 counts as a number)
+function countMissing(doc){ return items.filter(it=>num(doc && doc.values ? doc.values[it.id] : null)==null); }
+function countComplete(doc){ return !!doc && !countMissing(doc).length; }
+// steps are locked in order for today onwards; past days stay open so a forgotten count can always be filled in
+function inOrder(){ return view.date >= ymd(new Date()); }
 // for one meal of the viewed day: which items had to be prepped, and which of them still have no entry
 function prepProgress(meal){
   const step = STEPS.find(s=>s.kind==="prep" && s.meal===meal);
   const src = docs[stockSource(step).path];
   if(src===undefined) return {loading:true, required:[], pending:[], skipped:0};
-  if(!src) return {noStock:true, required:[], pending:[], skipped:0};   // stock unknown: nothing can be required
+  if(!countComplete(src)) return {waiting:true, missing:countMissing(src).length, required:[], pending:[], skipped:0};   // stock unknown for some items: cannot tell what is required
   const dt = dayType(view.date).type;
   const required = items.filter(it=>{ const l=judge(it, num(src.values&&src.values[it.id]), dt, meal).level; return l==="high"||l==="mid"||l==="low"; });
   const done = (docs[prepPath(view.date,meal)]||{}).done||{};
@@ -305,19 +310,20 @@ function prepProgress(meal){
 }
 // the stock count after a service stays closed until that service's prep has an entry for every required item
 function countLock(meal){
-  if(docs[countPath(view.date,meal)]) return null;              // already counted: keep it editable
+  if(!inOrder() || docs[countPath(view.date,meal)]) return null;   // already saved once: keep it editable
   const p = prepProgress(meal);
   if(p.loading) return {loading:true};
-  return p.pending.length ? p : null;
+  return p.waiting || p.pending.length ? p : null;
 }
 function stepStatus(step){
   if(step.kind==="count"){
-    if(docs[countPath(view.date,step.meal)]) return {t:"入力済",c:"done"};
+    const doc = docs[countPath(view.date,step.meal)];
+    if(doc) return countComplete(doc) ? {t:"入力済",c:"done"} : {t:"入力途中・残り"+countMissing(doc).length,c:"lock"};
     const lock = countLock(step.meal);
     return lock && !lock.loading ? {t:"仕込み入力待ち",c:"lock"} : {t:"未入力",c:""};
   }
   const p = prepProgress(step.meal);
-  if(p.loading || p.noStock) return {t:"在庫待ち",c:""};
+  if(p.loading || p.waiting) return {t:"在庫待ち",c:""};
   if(!p.required.length) return {t:"仕込み不要",c:"done"};
   if(p.pending.length) return {t:(p.required.length-p.pending.length)+"/"+p.required.length,c:""};
   return {t: p.skipped ? "完了・できず"+p.skipped : "完了", c:"done"};
@@ -599,7 +605,9 @@ function renderPrep(step, type){
 
   let h = `<section class="sec-head"><h2>${esc(step.label)} <span class="num">${spanOf(step)}</span></h2>
     <span class="sub">在庫は ${esc(src.label)} の入力値 ・ ${type==="pre"?"休日前":"平日"}の閾値＋使う見込みで計算</span></section>`;
-  if(srcDoc===undefined) h += `<div class="banner">在庫を読み込み中…</div>`;
+  if(srcDoc===undefined) return h + `<div class="banner">在庫を読み込み中…</div>`;
+  if(!countComplete(srcDoc) && inOrder()) return h + waitingForCount(step);
+  if(srcDoc && !countComplete(srcDoc)) h += `<div class="banner warn"><b>${esc(md(src.date))} の${esc(stepInfo(src.step).label)}が途中です（残り ${countMissing(srcDoc).length} 件）</b><button class="btn primary" data-act="goto" data-date="${src.date}" data-key="${src.step}">続きを入力する</button></div>`;
   else if(!srcDoc) h += `<div class="banner warn"><b>${esc(md(src.date))} の${esc(stepInfo(src.step).label)}が未入力です</b><span>在庫が分からないため必要量を出せません。閾値を目安に仕込むか、先に在庫を入力してください。</span><button class="btn primary" data-act="goto" data-date="${src.date}" data-key="${src.step}">在庫を入力する</button></div>`;
   h += `<div class="summary">
     <span class="pill lv-high">高 ${cnt("high")}</span><span class="pill lv-mid">中 ${cnt("mid")}</span><span class="pill lv-low">低 ${cnt("low")}</span>
@@ -619,6 +627,17 @@ function renderPrep(step, type){
     h += `<details class="okgrp"><summary>足りている食材 ${ok.length}件</summary><div class="list">` + ok.map(r=>prepRow(r, done, qtyDraft, pPath)).join("") + `</div></details>`;
   }
   return h;
+}
+
+// shown instead of a step whose starting stock is not fully counted yet
+function waitingForCount(prepStep){
+  const src = stockSource(prepStep), doc = docs[src.path], miss = countMissing(doc);
+  return `<div class="locked">
+    <b>先に${esc(src.label)}を終わらせてください</b>
+    <p>${doc ? `${esc(md(src.date))} の在庫が、まだ ${miss.length} 件入力されていません。` : `${esc(md(src.date))} の在庫がまだ入力されていません。`}全部入力すると、${esc(prepStep.label)}に進めます。${prepStep.meal==="lunch" ? "昨日の入力を忘れたときは、いま残っている量を入れてください。" : ""}</p>
+    ${doc ? `<ul>${miss.slice(0,8).map(it=>`<li>${esc(it.name||"(名前なし)")}</li>`).join("")}${miss.length>8?`<li>ほか ${miss.length-8} 件</li>`:""}</ul>` : ""}
+    <button class="btn primary" data-act="goto" data-date="${src.date}" data-key="${src.step}">${doc?"続きを入力する":"在庫を入力する"}</button>
+  </div>`;
 }
 
 function prepRow(r, done, qtyDraft, pPath){
@@ -668,6 +687,7 @@ function renderCount(step, type){
   if(lock && lock.loading) return h + `<div class="banner">仕込みの記録を読み込み中…</div>`;
   if(lock){
     const ps = STEPS.find(s=>s.kind==="prep" && s.meal===step.meal);
+    if(lock.waiting) return h + waitingForCount(ps);
     return h + `<div class="locked">
       <b>先に${esc(ps.label)}の入力を済ませてください</b>
       <p>仕込みが必要な食材が、まだ ${lock.pending.length} 件「仕込んだ」か「できなかった」になっていません。全部入力すると、在庫を入力できます。</p>
@@ -675,6 +695,8 @@ function renderCount(step, type){
       <button class="btn primary" data-act="step" data-key="${ps.key}">${esc(ps.label)}へ</button>
     </div>`;
   }
+  if(saved && !countComplete(saved)) h += `<div class="banner warn"><b>入力途中です（残り ${countMissing(saved).length} 件）</b><span>黄色の食材を全部入力して保存すると、次に進めます。残っていないものは「0」を入れてください。</span></div>`;
+  else if(saved && step.meal==="dinner" && !inOrder()) h += `<div class="banner okb"><b>在庫チェックが終わっています</b><button class="btn" data-act="goto" data-date="${addDays(view.date,1)}" data-key="prep-lunch">${esc(md(addDays(view.date,1)))} のランチ仕込みへ</button></div>`;
   if(saved && saved.savedAt) h += `<div class="banner"><span>保存済み：${esc(new Date(saved.savedAt).toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"}))}。直して「保存」すると上書きします。</span></div>`;
   Object.keys(groups).forEach(c=>{
     h += `<div class="cgroup"><h3>${esc(c)}</h3><div class="list">` + groups[c].map(it=>{
@@ -1223,6 +1245,13 @@ function saveCount(path, meal){
   write(path, ()=>sb.from("counts").upsert({store_id:sid(), id, day:date, meal, vals:values, saved_at:savedAt}, {onConflict:"store_id,id"})).then(()=>{
     docs[path] = {date, meal, values, savedAt};
     delete drafts[dk]; try{localStorage.removeItem("draft:"+dk)}catch(e){}
+    const left = countMissing(docs[path]).length;
+    if(left){                                   // partly filled: keep it, but stay here until every item has a number
+      toast("途中まで保存しました。残り "+left+" 件を入力してください");
+      render();
+      const el = document.querySelector("#main .crow.empty"); if(el) el.scrollIntoView({block:"center"});
+      return;
+    }
     toast("在庫を保存しました");
     const idx = STEPS.findIndex(s=>s.key===view.step);
     if(idx>=0 && idx<3){ view.step = STEPS[idx+1].key; }
