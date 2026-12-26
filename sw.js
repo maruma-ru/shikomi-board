@@ -1,9 +1,9 @@
-// 仕込みボードの画面ファイルをキャッシュして、通信が不安定でも画面が開けるようにする。
+// DANDORI の画面ファイルをキャッシュして、通信が不安定でも画面が開けるようにする。
 // データ（Supabase）はキャッシュしない。
 // 更新したら CACHE の番号と、index.html の ?v= の番号を上げる。
-const CACHE = "shikomi-v16";
+const CACHE = "shikomi-v17";
 const SHELL = ["./", "index.html", "app.css?v=10", "app.js?v=10", "config.js?v=10", "manifest.webmanifest",
-               "icons/icon-192.png", "icons/apple-touch-icon.png"];
+               "icons/icon-192.png", "icons/logo-mark.svg", "icons/apple-touch-icon.png"];
 
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, {cache: "reload"}))))

@@ -1,4 +1,6 @@
-# 仕込みボード
+# DANDORI（旧：仕込みボード）
+
+![DANDORI](icons/logo.png)
 
 店舗の iPad で使う仕込みチェックリストのウェブアプリです。
 
@@ -68,7 +70,7 @@ window.SHIKOMI_CONFIG = {
      ```
      git init
      git add .
-     git commit -m "仕込みボード"
+     git commit -m "DANDORI"
      git branch -M main
      git remote add origin https://github.com/<ユーザー名>/shikomi-board.git
      git push -u origin main
